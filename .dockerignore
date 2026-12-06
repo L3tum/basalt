@@ -6,5 +6,6 @@ models
 **/*.pyc
 *.basalt
 **/*.basalt
+serve/tests
 **/*.tar.gz
 **/*.zip
