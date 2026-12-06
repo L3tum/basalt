@@ -36,7 +36,7 @@ target_include_directories(core_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(core_host PUBLIC platform warnings)
 
 # ---- core (GPU runtime) ---------------------------------------------
-add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/card_link_probe.cu src/core/ram_load.cpp src/core/shared_ram.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/kv_reservoir.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
+add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/card_link_probe.cu src/core/ram_load.cpp src/core/shared_ram.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/kv_reservoir.cpp src/core/elastic_array.cpp src/core/vram_budget.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
                              src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp
                              src/core/cell_copy.cpp src/core/gpu_mem_info.cpp src/core/pdl.cpp src/core/window_sync.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -381,6 +381,12 @@ if(BUILD_TESTING)
   target_link_libraries(region_copy_test PRIVATE core)
   basalt_gpu_test(NAME region_copy_test COMMAND region_copy_test)
   set_tests_properties(region_copy_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # the VRAM budget (--vram-budget-mib): off-mode room is the card's host truth, budgeted room is the budget minus own,
+  # and a budget above the card's total is refused
+  add_executable(vram_budget_test tests/core/vram_budget_test.cpp)
+  target_link_libraries(vram_budget_test PRIVATE core)
+  basalt_gpu_test(NAME vram_budget_test COMMAND vram_budget_test)
+  set_tests_properties(vram_budget_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(conversation_validation_test tests/core/conversation_validation_test.cpp)
   target_link_libraries(conversation_validation_test PRIVATE model_qwen4exp_engine)

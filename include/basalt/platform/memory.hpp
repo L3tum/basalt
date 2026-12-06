@@ -304,10 +304,27 @@ std::string commit_headroom_note();
 std::optional<uint64_t> available_commit();
 
 /// The RAM left free for the rest of the system (--ram-reserve-mib): the expert tiers leave it, and while serving the
-/// RAM guard holds that line.  0: nothing is kept and the guard is off.
+/// RAM guard holds that line.  0: nothing is kept and the guard is off.  With a RAM budget it is the margin inside
+/// the budget the engine may not grow into.
 uint64_t ram_reserve();
 void set_ram_reserve(uint64_t bytes);
 inline constexpr uint64_t kDefaultRamReserveBytes = 2ull << 30;
+
+/// The engine's own RAM cap (--ram-budget-mib, in bytes; 0 = off) and its setter.  While on, the engine plans from
+/// the budget minus what this process holds instead of from the machine's free RAM; the reserve stays a margin
+/// inside the budget, and the machine's free RAM beside the budget is never the constraint.
+void set_ram_budget(uint64_t bytes);
+uint64_t ram_budget_bytes();
+inline bool ram_budget_on() { return ram_budget_bytes() > 0; }
+
+/// The room a total-footprint cap leaves for a new allocation: `budget` minus the `own` already held and a `margin`
+/// to keep, floored at 0.  The RAM and VRAM budgets share it: the RAM budget passes `ram_reserve()` as the margin
+/// and the VRAM budget passes 0 (its margin lives at the planning sites).
+inline uint64_t budget_room(uint64_t budget, uint64_t own, uint64_t margin = 0) {
+    if (own >= budget) return 0;
+    const uint64_t left = budget - own;
+    return left > margin ? left - margin : 0;
+}
 
 /// Below this much available RAM a running request stops whatever the stall reading says: what a request still
 /// allocates (its own buffers, a checkpoint) plus room for the OS to compress or drop other programs' idle pages.
@@ -390,9 +407,21 @@ inline uint64_t effective_ram_reserve(const HostMemory& m, uint64_t reserve, boo
 /// chunk is sized to stay within it).
 inline constexpr uint64_t kPromptFileReadBytes = 3584ull << 20;
 
-/// The RAM a page-locked or fully resident allocation may take now: HostMemory::pinnable (`available` when it is not
-/// `pinned`) less ram_reserve().  `known` is false when the OS gives no reading (nothing is refused then).
+/// The RAM a page-locked or fully resident allocation may take now (bytes).  Without a RAM budget,
+/// HostMemory::pinnable (`available` when it is not `pinned`) less ram_reserve().  With one, the budget minus what
+/// this process holds and less the reserve: the machine's free RAM beside the budget is not the constraint then,
+/// and `pinned` changes nothing there (the budget's remaining is the room either way).  `known` is false when the
+/// reading cannot be taken (the OS gives no pinnable/free-RAM reading, or the process's own usage is unreadable
+/// with a budget set); the returned value is then conservative for the callers: UINT64_MAX in host mode (unknown,
+/// so nothing is refused) and 0 in budget mode (the budget cannot be honoured, so nothing may be taken).
 uint64_t ram_budget(bool* known = nullptr, bool pinned = true);
+
+/// What the RAM guard and the load watchdog sample: without a RAM budget, the host's free RAM (available_memory());
+/// with one, the budget's remaining ("MiB left in the budget"), which can only shrink with the engine's own growth.
+/// An exhausted budget reads 1 byte instead of 0: a 0 reading means "no reading" to ram_below_floor, and an exhausted
+/// budget is below the floor by definition.
+uint64_t guarded_ram_room();
+
 
 /// Commit charge left below which the OS is asked whether it still commits memory: a few of the buffers a load or a
 /// request allocates.

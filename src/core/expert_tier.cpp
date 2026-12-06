@@ -15,6 +15,7 @@
 #include "basalt/core/route_report.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include <cstdio>
 #include <optional>
 
@@ -136,10 +137,11 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
             }
         }
     }
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
+    bool vram_known = false;
+    uint64_t free_b = core::vram_room(&vram_known);   // the budget's remaining on the primary card when budgeted,
+                                                     // this card's free VRAM (host-truth) otherwise
+    if (!vram_known) {
+        err = core::vram_room_refusal(s_.name);
         return false;
     }
     free_b = free_b > planned_vram_on_dev ? free_b - planned_vram_on_dev : 0;
@@ -230,11 +232,22 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // shows the RAM they will take: the free RAM a tier sizes itself against is less what the tiers before this one
     // planned (0 for the first tier, so a single tier's own reading is unchanged).
     auto read_usable = [&] {
+        // the host read always runs: its cgroup limit feeds the machine's `total` below even in budget mode
         const bool ok = platform::host_available_memory(hm);
         free_raw = ok ? hm.pinnable : 0;
         avail = free_raw > reads.planned_ram_bytes ? free_raw - reads.planned_ram_bytes : 0;
-        const uint64_t usable_now = ok ? platform::ram_usable(hm, p.ram_reserve, true) : 0;
-        const uint64_t phys_now = ok ? platform::ram_usable(hm.physical(), p.ram_reserve, true) : 0;
+        uint64_t usable_now, phys_now;
+        if (platform::ram_budget_on()) {
+            // budget mode: the tier's room is the budget's remainder, not the machine's free RAM; fail-closed when the
+            // engine's own RSS is unreadable.  The budget is one number, so it carries no separate physical bound
+            bool known = false;
+            usable_now = platform::ram_budget(&known);
+            if (!known) usable_now = 0;
+            phys_now = usable_now;
+        } else {
+            usable_now = ok ? platform::ram_usable(hm, p.ram_reserve, true) : 0;
+            phys_now = ok ? platform::ram_usable(hm.physical(), p.ram_reserve, true) : 0;
+        }
         usable_phys = phys_now > reads.planned_ram_bytes ? phys_now - reads.planned_ram_bytes : 0;
         return usable_now > reads.planned_ram_bytes ? usable_now - reads.planned_ram_bytes : 0;
     };
@@ -332,9 +345,12 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             const int dev_h = std::min(n_expert_, p.main_homes + p.peer_slots);
             const uint64_t want_bytes = p.any_per_expert ? (dev_h > 0 ? cold_ram_bytes(dev_h) : p.compact_ram_total)
                                                          : (uint64_t) (homes.ram + homes.file + 1) * p.one_each_ram;
-            const uint64_t keep = core::pinned_cache_keep(
-                core::file_cache_keep(ram_avail, ram_avail_for(usable_phys, p.main_homes), plan_extra, true, want_bytes, cache),
-                hm.available - hm.pinnable);
+            const uint64_t raw_keep = core::file_cache_keep(
+                ram_avail, ram_avail_for(usable_phys, p.main_homes), plan_extra, true, want_bytes, cache);
+            // budget mode: the margin is inside the budget's remaining, which is pin-agnostic; off mode sizes the
+            // pinned extra (the pinnable gap a pin cannot take) from the host's free RAM as before
+            const uint64_t keep = platform::ram_budget_on() ? raw_keep
+                                                           : core::pinned_cache_keep(raw_keep, hm.available - hm.pinnable);
             // On unified memory, what the homes leave free is already free in the same pool for prompts/page cache; only
             // keep any file-cache requirement beyond it.
             const uint64_t beside = homes_room(p, p.main_homes);

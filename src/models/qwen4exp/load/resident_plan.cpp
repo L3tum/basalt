@@ -249,7 +249,11 @@ int resident_plan(Context& context) {
         basalt::platform::HostMemory hm;
         const bool have_hm = basalt::platform::host_available_memory(hm);
         basalt::platform::HostMemory plan_hm = hm;
-        if (o.resident_pin) {
+        if (basalt::platform::ram_budget_on()) {
+            bool known = false;
+            in.ram_available = basalt::platform::ram_budget(&known);
+            if (!known) in.ram_available = 0;   // fail-closed: the pure rule then plans the safe mode
+        } else if (o.resident_pin) {
             uint64_t base_ram = have_hm ? hm.pinnable : basalt::platform::pinnable_memory();
             if (base_ram == 0) base_ram = basalt::platform::available_memory();
             in.ram_available = base_ram;

@@ -656,6 +656,44 @@ class EveryOption(unittest.TestCase):
         self.assertEqual(built_flag_mismatch(qwen4 - {"--kv"}), ({"--kv"}, set()))
         self.assertEqual(built_flag_mismatch(qwen4 | {"--no-such-flag"}), (set(), {"--no-such-flag"}))
 
+    # the pinning assertion: the scraper's value-taking set must still contain every flag we know takes a value; a
+    # regression of the scraping heuristic would drop one and fail this loudly
+    def test_the_scraper_keeps_the_pinned_value_taking_flags(self):
+        flags = engine_parser_flags()
+        value_taking = {f for f, takes in flags.items() if takes}
+        missing = PINNED_VALUE_TAKING - value_taking
+        self.assertEqual(missing, set(), "the scraper demoted these value-taking flags to switches: %s" % sorted(missing))
+
+
+class ParseEndRefusals(unittest.TestCase):
+    """The budget refusals the engine makes at parse end, as the built binary says them: refused before anything
+    loads, exit 2, both numbers named on stderr."""
+
+    def run_refused(self, *args) -> str:
+        engine_bin = ROOT / "bin/basalt"
+        if not engine_bin.exists():
+            self.skipTest("no built bin/basalt")
+        r = subprocess.run([str(engine_bin), *args], cwd=ROOT, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2, "the refusal should exit 2; stderr: %s" % r.stderr)
+        return r.stderr
+
+    def test_ram_budget_above_the_machine_ram_is_refused(self):
+        huge = "419430400"   # 400,000 GiB: no machine's RAM (nor cgroup limit) reaches it
+        err = self.run_refused("--ram-budget-mib", huge)
+        self.assertIn("--ram-budget-mib " + huge, err)
+        self.assertIn("refusing to start", err)
+        self.assertIn("largest safe value", err)
+
+    def test_ram_reserve_larger_than_the_ram_budget_is_refused(self):
+        err = self.run_refused("--ram-budget-mib", "8192", "--ram-reserve-mib", "16384")
+        self.assertIn("--ram-reserve-mib 16384 is more than the whole --ram-budget-mib 8192", err)
+        self.assertIn("refusing to start", err)
+
+    def test_vram_reserve_larger_than_the_vram_budget_is_refused(self):
+        err = self.run_refused("--vram-budget-mib", "1024", "--vram-reserve-mib", "2048")
+        self.assertIn("--vram-reserve-mib 2048 is more than the whole --vram-budget-mib 1024", err)
+        self.assertIn("refusing to start", err)
+
 
 class ApiKey(unittest.TestCase):
     def test_the_config_cannot_hold_a_key(self):

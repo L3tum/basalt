@@ -286,19 +286,26 @@ void Runtime::start_guard() {
                           (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
     }
     // what a stop's error compares against, to tell the engine's own growth from other programs'
-    basalt::platform::HostMemory ready_hm;
-    if (basalt::platform::host_available_memory(ready_hm)) {
-        ready_avail = ready_hm.physical().shared_room(false);
-        ready_cgroup_avail = ready_hm.cgroup_available != ~uint64_t{0} ? ready_hm.cgroup_available : ready_avail;
-    } else {
-        ready_avail = basalt::platform::available_memory();
-        ready_cgroup_avail = ready_avail;
-    }
     {
         const basalt::platform::ProcessMemory pm = basalt::platform::process_memory();
         ready_footprint = (uint64_t) pm.footprint_mib << 20;
         ready_file_cache = (uint64_t) pm.file_cache_mib << 20;
         ready_rss = (uint64_t) pm.rss_mib << 20;
+    }
+    if (basalt::platform::ram_budget_on()) {
+        // with the RAM budget on this is the budget's remaining at READY (the guard watches the same number), so "the
+        // others" can never be blamed: the budget's remaining can only shrink with the engine's own growth
+        ready_avail = basalt::platform::budget_room(basalt::platform::ram_budget_bytes(), ready_rss);
+        ready_cgroup_avail = ready_avail;
+    } else {
+        basalt::platform::HostMemory ready_hm;
+        if (basalt::platform::host_available_memory(ready_hm)) {
+            ready_avail = ready_hm.physical().shared_room(false);
+            ready_cgroup_avail = ready_hm.cgroup_available != ~uint64_t{0} ? ready_hm.cgroup_available : ready_avail;
+        } else {
+            ready_avail = basalt::platform::available_memory();
+            ready_cgroup_avail = ready_avail;
+        }
     }
 }
 
@@ -321,7 +328,7 @@ void Runtime::clear_conversation_cache() {
                 gone.conversations, (unsigned long long) (gone.bytes >> 20));
     std::fflush(stdout);
     report_conversations();
-}
+}.
 
 void Runtime::shed_if_low() {
     if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok && !basalt::platform::ram_guard_commit_low()) {

@@ -371,13 +371,42 @@ std::optional<uint64_t> known_pinnable_memory() {
 
 namespace {
 std::atomic<uint64_t> g_ram_reserve{kDefaultRamReserveBytes};
+std::atomic<uint64_t> g_ram_budget{0};   ///< --ram-budget-mib, in bytes (0 = off)
 }  // namespace
 
 uint64_t ram_reserve() { return g_ram_reserve.load(); }
 
 void set_ram_reserve(uint64_t bytes) { g_ram_reserve = bytes; }
 
+void set_ram_budget(uint64_t bytes) { g_ram_budget = bytes; }
+
+uint64_t ram_budget_bytes() { return g_ram_budget.load(); }
+
+// What the RAM guard and the load watchdog watch: without a RAM budget the host's free RAM; with one, the
+// budget's remaining ("MiB left in the budget"), which can only shrink with the engine's own growth.  An
+// exhausted budget reads 1 byte instead of 0: a 0 reading means "no reading" to ram_below_floor, and an
+// exhausted budget is below the floor by definition.  An unreadable own RSS reads as 0, so the remaining reads
+// full and the guard then fails open on the unreadable reading, the way an unreadable host reading does off.
+uint64_t guarded_ram_room() {
+    const uint64_t budget = g_ram_budget.load();
+    if (budget == 0) return available_memory();
+    const uint64_t own = own_rss_bytes();
+    return own >= budget ? 1 : budget - own;
+}
+
 uint64_t ram_budget(bool* known, bool pinned) {
+    const uint64_t budget = g_ram_budget.load();
+    if (budget > 0) {
+        // with the budget on, what a plan spends is the budget's remaining; the machine's free RAM beside it is
+        // not the constraint, and `pinned` changes nothing there (the remaining is the room either way)
+        const uint64_t own = own_rss_bytes();
+        if (own == 0) {   // the own usage is unreadable: the budget cannot be honoured, so nothing may be taken
+            if (known) *known = false;
+            return 0;
+        }
+        if (known) *known = true;
+        return budget_room(budget, own, ram_reserve());
+    }
     HostMemory m;
     if (host_available_memory(m)) {
         if (known) *known = true;
@@ -417,25 +446,30 @@ struct MemoryWatchdog {
                 }
                 LoadMemorySample sample{floor_bytes};
                 const HostMemory now = sample_memory(&sample);
-                const LoadStop why = load_stop(now, floor_bytes);
-                if (why == LoadStop::Commit) {
-                    basalt::log::error("basalt", "%s", commit_exhausted_message(" while loading").c_str());
+                const uint64_t avail = guarded_ram_room();
+                if (avail > 0 && avail < floor_bytes) {
+                    // the machine's free RAM beside a RAM budget is not the constraint, so the info line (and the
+                    // check itself) stay budget-side: only off-budget does the sample's own host reading get named
+                    if (g_ram_budget.load() == 0) {
+                        const auto group = sample.group.string();
+                        const uint64_t reserve = ram_reserve();
+                        const uint64_t eff_reserve = sample.leaf ? cgroup_ram_reserve(reserve) : reserve;
+                        basalt::log::info("basalt", "RAM load check: %llu MiB available (%s%s%s), %llu MiB on host, "
+                                                    "%llu MiB required, %llu MiB reserve",
+                                          (unsigned long long) (avail >> 20), sample.source, group.empty() ? "" : " at ",
+                                          group.c_str(), (unsigned long long) (sample.host_available >> 20),
+                                          (unsigned long long) (floor_bytes >> 20), (unsigned long long) (eff_reserve >> 20));
+                    }
+                    basalt::log::error("basalt", "%s",
+                                       ram_exhausted_message(avail, g_resident_mode.load(), g_resident_copy.load(),
+                                                             ram_reserve()).c_str());
                     std::fflush(basalt::log::stream());
                     hard_exit(1);
                 }
-                if (why == LoadStop::Ram) {
-                    const uint64_t avail = now.physical().available;
-                    const auto group = sample.group.string();
-                    const uint64_t reserve = ram_reserve();
-                    const uint64_t eff_reserve = sample.leaf ? cgroup_ram_reserve(reserve) : reserve;
-                    basalt::log::info("basalt", "RAM load check: %llu MiB available (%s%s%s), %llu MiB on host, "
-                                                "%llu MiB required, %llu MiB reserve",
-                                      (unsigned long long) (avail >> 20), sample.source, group.empty() ? "" : " at ",
-                                      group.c_str(), (unsigned long long) (sample.host_available >> 20),
-                                      (unsigned long long) (floor_bytes >> 20), (unsigned long long) (eff_reserve >> 20));
-                    basalt::log::error("basalt", "%s",
-                                       ram_exhausted_message(avail, g_resident_mode.load(), g_resident_copy.load(),
-                                                             eff_reserve).c_str());
+                // the commit charge ends a load on both paths: Windows charges GPU allocations and pinned RAM to it,
+                // whatever the budget says
+                if (load_stop(now, floor_bytes) == LoadStop::Commit) {
+                    basalt::log::error("basalt", "%s", commit_exhausted_message(" while loading").c_str());
                     std::fflush(basalt::log::stream());
                     hard_exit(1);
                 }
@@ -483,6 +517,13 @@ std::string commit_exhausted_message(const std::string& doing) {
 std::string ram_exhausted_message(uint64_t avail, bool resident, uint64_t copy_bytes, uint64_t reserve) {
     const unsigned long long mib = (unsigned long long) (avail >> 20);
     char buf[384];
+    if (g_ram_budget.load() > 0) {
+        // with a RAM budget the exhausted reading is the budget's remaining, and the fix is the budget itself, not
+        // the experts' RAM copy: raise the budget
+        std::snprintf(buf, sizeof buf, "RAM ran out loading (%llu MiB left in the RAM budget); raise --ram-budget-mib",
+                      mib);
+        return buf;
+    }
     if (!resident) {
         std::snprintf(buf, sizeof buf, "RAM ran out loading (%llu MiB free); use "
                                        "--resident-experts or --mmap-experts", mib);
@@ -556,7 +597,8 @@ std::string ram_stop_message(uint64_t avail, uint64_t floor, uint64_t hard, cons
                       (unsigned long long) (floor >> 20));
     char tail[160] = "";
     if (own > others)
-        std::snprintf(tail, sizeof tail, "; lower --resident-budget-gib");
+        std::snprintf(tail, sizeof tail, ram_budget_on() ? "; raise %s" : "; lower %s",
+                      ram_budget_on() ? "--ram-budget-mib" : "--resident-budget-gib");
     else if (others >= (1ull << 20))
         std::snprintf(tail, sizeof tail, "; other programs took %llu MiB since the engine was ready",
                       (unsigned long long) (others >> 20));
@@ -707,9 +749,10 @@ void start_ram_guard(uint64_t floor_bytes) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
             }
-            HostMemory hm;
-            bool have_hm = read_host_available_memory(hm, "", "", "", "");
-            uint64_t fallback_avail = have_hm ? 0 : os_available_memory();
+                    have_hm = read_host_available_memory(hm, "", "", "", "");
+                    fallback_avail = have_hm ? 0 : os_available_memory();
+                    avail = guarded_ram_room();   // the budget's remaining when budgeted, host truth otherwise
+                    avail_after = avail;
 #if defined(_WIN32)
             const uint64_t configured = g_guard_floor.load();
             const RamGuardReading cur = have_hm ? ram_guard_reading(hm.physical(), configured)
@@ -732,9 +775,11 @@ void start_ram_guard(uint64_t floor_bytes) {
                         logged_reclaim = true;
                     }
                     reclaim_view_now();
-                    have_hm = read_host_available_memory(hm, "", "", "", "");
-                    fallback_avail = have_hm ? 0 : os_available_memory();
-                    avail_after = have_hm ? ram_guard_reading(hm.physical(), configured).available : fallback_avail;
+        if (g_guard_on.load()) {
+            HostMemory hm;
+            const bool have_hm = read_host_available_memory(hm, "", "", "", "");
+            guard_judge(hm, have_hm, have_hm ? 0 : os_available_memory());
+        }
                     last_reclaim = std::chrono::steady_clock::now();
                 }
             }
