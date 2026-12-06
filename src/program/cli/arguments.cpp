@@ -6,6 +6,8 @@
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/core/vram_budget.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/program/options.hpp"
 
 #include <algorithm>
@@ -196,7 +198,8 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--conversation-cache-dir") o.conversation_cache_dir = next("--conversation-cache-dir");
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-disk-mib" ||
-                 a == "--conversation-cache-min-tokens" || a == "--ram-reserve-mib" || a == "--checkpoint-pool-mib") {
+                 a == "--conversation-cache-min-tokens" || a == "--ram-reserve-mib" || a == "--checkpoint-pool-mib" ||
+                 a == "--vram-budget-mib" || a == "--ram-budget-mib") {
             const std::string value = next(a.c_str());
             int64_t number = 0;
             const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
@@ -211,6 +214,8 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             else if (a == "--conversation-cache-disk-mib") o.conversation_cache_disk_mib = number;
             else if (a == "--conversation-cache-min-tokens") o.conversation_cache_min_tokens = (int) number;
             else if (a == "--ram-reserve-mib") o.ram_reserve_mib = number;
+            else if (a == "--vram-budget-mib") o.vram_budget_mib = number;
+            else if (a == "--ram-budget-mib") o.ram_budget_mib = number;
             else if (a == "--checkpoint-pool-mib") o.checkpoint_pool_mib = number;
             else o.conversation_cache_slots = (int) number;
         }
@@ -251,6 +256,51 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         }
     }
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
+    if (o.vram_budget_mib > 0) {
+        // a reserve larger than the budget leaves no room on the primary card: the engine could never take anything
+        if (o.vram_reserve_mib > o.vram_budget_mib) {
+            basalt::log::error("basalt", "--vram-reserve-mib %lld is more than the whole --vram-budget-mib %lld, leaving no "
+                                      "room on the primary card: refusing to start; lower --vram-reserve-mib",
+                               (long long) o.vram_reserve_mib, (long long) o.vram_budget_mib);
+            return 2;
+        }
+        basalt::core::set_vram_budget((uint64_t) o.vram_budget_mib << 20);
+    }
+    if (o.ram_budget_mib > 0) {
+        const uint64_t budget_bytes = (uint64_t) o.ram_budget_mib << 20;
+        // fail-closed: with a budget set the engine plans from it, and a budget it cannot measure cannot be honoured
+        if (basalt::platform::process_memory().rss_mib == 0) {
+            basalt::log::error("basalt", "--ram-budget-mib %lld: the process's RAM usage cannot be read, so the budget "
+                                      "cannot be honoured: refusing to start",
+                               (long long) o.ram_budget_mib);
+            return 2;
+        }
+        // a budget above the machine's effective RAM can never bind: the kernel's OOM killer would fire first
+        basalt::platform::HostMemory hm;
+        uint64_t ceiling = 0;
+        if (basalt::platform::host_available_memory(hm) && hm.cgroup_limit != ~uint64_t{0})
+            ceiling = hm.cgroup_limit;   // a container's limit is the ceiling
+        else
+            ceiling = basalt::platform::total_physical_memory();
+        if (ceiling > 0 && budget_bytes > ceiling) {
+            // the check is budget_bytes > ceiling, so a budget of exactly the ceiling passes: the advice is the
+            // inclusive ceiling in MiB
+            basalt::log::error("basalt", "--ram-budget-mib %lld exceeds this machine's %llu MiB of RAM%s: refusing to "
+                                      "start; the largest safe value is %lld",
+                               (long long) o.ram_budget_mib, (unsigned long long) (ceiling >> 20),
+                               ceiling != basalt::platform::total_physical_memory() ? " (the container's limit)" : "",
+                               (long long) (ceiling >> 20));
+            return 2;
+        }
+        // a reserve larger than the budget leaves no room: the engine could never take anything of it
+        if (o.ram_reserve_mib > o.ram_budget_mib) {
+            basalt::log::error("basalt", "--ram-reserve-mib %lld is more than the whole --ram-budget-mib %lld, leaving no "
+                                      "room: refusing to start; lower --ram-reserve-mib",
+                               (long long) o.ram_reserve_mib, (long long) o.ram_budget_mib);
+            return 2;
+        }
+        basalt::platform::set_ram_budget(budget_bytes);
+    }
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
         basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
     // a model of several slots makes them from its KV pool (vLLM's max_num_seqs caps them); a model of one has no slot flags

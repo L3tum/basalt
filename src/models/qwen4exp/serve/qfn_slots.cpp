@@ -2,6 +2,7 @@
 // reads and the facts the shared server reports.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
@@ -124,8 +125,8 @@ uint64_t QfnEngine::slot_room_wanted(int b, int64_t positions) {
 }
 
 int64_t QfnEngine::room_above_reserve() const {
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise
+    const uint64_t free_b = basalt::core::vram_room();
     return std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom());
 }
 

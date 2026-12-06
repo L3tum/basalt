@@ -214,8 +214,16 @@ int resident_plan(Context& context) {
         const auto topo = basalt::platform::detect_cpu_topology(true, basalt::platform::CpuAffinity::All);
         bp::AutoInputs in;
         in.ram_total = basalt::platform::total_physical_memory();
-        // the container-aware reading (a memory cap below the machine's RAM), the one the RAM copy is checked against
-        in.ram_available = o.resident_pin ? basalt::platform::pinnable_memory() : basalt::platform::available_memory();
+        // the RAM the engine may take of its own: with a RAM budget the budget's remaining (the machine's free RAM
+        // beside it is not the constraint then; `resident_pin` changes nothing there), else the container-aware
+        // host reading the RAM copy is checked against, pinnable when the copy is pinned
+        bool known = false;
+        if (basalt::platform::ram_budget_on()) {
+            in.ram_available = basalt::platform::ram_budget(&known);
+            if (!known) in.ram_available = 0;   // fail-closed: the pure rule then plans the safe mode
+        } else {
+            in.ram_available = o.resident_pin ? basalt::platform::pinnable_memory() : basalt::platform::available_memory();
+        }
         in.peer = o.peer_devices.size() == 1 && o.resident_cpu_experts;   // peer-exclusive: one tier card
         in.serve = o.serve;
         in.worker_cores = (int) topo.worker_cores.size();

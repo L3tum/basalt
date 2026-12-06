@@ -1,6 +1,7 @@
 // src/models/glm5next/model.cpp - loads a glm5-next pack onto the GPU, then sizes the caches and one session from
 // the pack geometry (§5.1).
 #include "basalt/core/loader.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/artifact/gguf_reader.hpp"   // ggml_type_name, for the expert types a pack carries
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/log.hpp"
@@ -367,7 +368,13 @@ bool GlmModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
     // window goes on top of them. Leave the card room for the pass and a window, or the first request runs out of
     // memory part way through the layers while the tier sits on the room they needed.
     const int own_mib = (int) (footprint_ / (1ull << 20));
-    if (req_.vram_reserve_mib < kScratchReserveMib + own_mib) req_.vram_reserve_mib = kScratchReserveMib + own_mib;
+    int want_reserve = kScratchReserveMib + own_mib;
+    // a VRAM budget caps the raise: the reserve is a margin inside the budget, never above it (the parse-end
+    // refusal keeps the asked reserve inside it; this automatic raise honours that too, so the tier's room never
+    // plans to 0 with the raise having quietly crossed the budget)
+    if (basalt::core::vram_budget_on())
+        want_reserve = std::min<int64_t>(want_reserve, (int64_t) (basalt::core::vram_budget_bytes() >> 20));
+    if (req_.vram_reserve_mib < want_reserve) req_.vram_reserve_mib = want_reserve;
     basalt::log::info("basalt glm5next", "the pass holds %d MiB on the card outside a window, so the tier leaves at least %d MiB free",
                       own_mib, req_.vram_reserve_mib);
     // Portable as well as mapped: a second card reads the rows its experts compute land in, and the activations it

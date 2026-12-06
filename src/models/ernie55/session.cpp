@@ -16,6 +16,7 @@
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -1218,10 +1219,12 @@ public:
         int was = 0;
         cudaGetDevice(&was);
         cudaSetDevice(device);
-        size_t free_b = 0, total_b = 0;
-        if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) free_b = 0;
+        // the budget's remaining when budgeted (the covered card), this card's free VRAM (host truth) otherwise;
+        // an unreadable reading leaves nothing free, as the failed host-truth read did
+        bool known = false;
+        const uint64_t room = basalt::core::vram_room(&known);
         cudaSetDevice(was);
-        return free_b;
+        return (size_t) (known ? room : 0);
     }
 
     double card_dsa_cell_bytes(int c) const {

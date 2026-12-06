@@ -4,6 +4,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
 
@@ -32,9 +33,11 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
         const int sets = ver.solo_set_count();
         bool fresh = sets < kSoloSets;
         if (fresh) {
-            size_t fb = 0, tb = 0;
-            basalt::core::gpu_mem_info(&fb, &tb);
-            fresh = (kv_floor > 0 || (int64_t) fb >= ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kSoloGraphBytes + (208ll << 20)) &&
+            // the budget's remaining when budgeted (an unreadable reading keeps the graphs cold), the card's free
+            // VRAM (host truth) otherwise; `graph_room` plans the same scale
+            bool known = false;
+            const uint64_t fb = basalt::core::vram_room(&known);
+            fresh = known && (kv_floor > 0 || (int64_t) fb >= ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kSoloGraphBytes + (208ll << 20)) &&
                     graph_room(kSoloGraphBytes, e);
         }
         if ((!fresh && sets == 0) || !ver.warm_session(view, e, fresh)) {

@@ -4,6 +4,7 @@
 
 #include "basalt/core/loader.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -239,8 +240,13 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
     uint64_t room_total = 0;
     for (const model::GpuCards::Card& card : c.cards) {
         core::OnDevice here(card.device);
-        size_t free_b = 0, total_b = 0;
-        const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
+        // the budget's remaining when budgeted, the card's free VRAM (host truth) otherwise; an unreadable
+        // reading gives the card no room, as the failed host-truth read did
+        bool known = false;
+        const uint64_t r = [&] {
+            const uint64_t room = basalt::core::vram_room(&known);
+            return known ? room : 0;
+        }();
         split_room_.push_back(r);
         room_total += r;
     }
@@ -465,10 +471,16 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
                                    2ull * (uint64_t) hca_ratio * (uint64_t) g.hca_head_dim * 4;
             }
             const uint64_t reserve = cache_bytes * n_sess + kGiB;   // + 1 GiB: the drafter's dense and scratch
-            size_t free_b = 0, total_b = 0;
+            uint64_t free_b = 0;
             {
                 core::OnDevice here(card_device(head_card()));
-                if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) free_b = 0;   // probe failed: no cache
+                // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise; an unreadable
+                // reading leaves the cache out (gpu_cache 0), as the failed host-truth read did
+                bool known = false;
+                free_b = [&] {
+                    const uint64_t room = basalt::core::vram_room(&known);
+                    return known ? room : 0;
+                }();
             }
             const uint64_t avail = free_b > reserve ? (uint64_t) free_b - reserve : 0;
             gpu_cache = avail >= (72ull << 30) ? 96 : avail >= (48ull << 30) ? 64 : avail >= (20ull << 30) ? 32 : 0;

@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/memory.cpp - memory operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 
@@ -111,8 +112,7 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
         return false;
     }
     const auto t0 = Clock::now();
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    uint64_t free_b = basalt::core::vram_room();   // the budget's remaining when budgeted, host-truth otherwise
     const int64_t want_free = (int64_t) reserve << 20, mapped = xcache.mapped_bytes();
     const int64_t before = xcache.slots();
     // what stays at least: the prompt path's smallest loan (256 tokens) and the 128 slots it must leave
@@ -204,7 +204,12 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
         }
     }
     relend();
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    {   // the reply reports the card's own free VRAM, host-truth: whatever the budget says, vram_free_mib is what the
+        // card holds free now (the server's monitoring reads it)
+        size_t host_free = 0, host_total = 0;   // host_total is only what the API demands
+        basalt::core::gpu_mem_info(&host_free, &host_total);
+        free_b = host_free;
+    }
     basalt::log::info("basalt serve", "VRAM %lld MiB kept free: the expert cache %lld -> %lld of %lld slots "
                          "(%.2f of %.2f GiB), %lld MiB free now, prompt chunk %lld, in %.0f ms%s",
                  reserve, (long long) before, (long long) xcache.slots(), (long long) xcache.full_slots(),
@@ -244,7 +249,13 @@ int QfnEngine::init_memory() {
     report_expert_tiers();
     // a VRAM shrink's RAM homes stop 256 MiB above the reserve
     src.set_homes_reserve(256ull << 20);
-    if (const uint64_t avail = basalt::platform::available_memory(); avail > 0)
+    // what the guard watches: the machine's free RAM, or the budget's remaining with a RAM budget on (the same
+    // figure its warnings report, so this line and the guard's always speak the same scale)
+    if (basalt::platform::ram_budget_on()) {
+        const uint64_t room = basalt::platform::guarded_ram_room();
+        basalt::log::info("basalt serve", "RAM budget: %.2f of %.2f GiB left",
+                          (double) room / 1073741824.0, (double) basalt::platform::ram_budget_bytes() / 1073741824.0);
+    } else if (const uint64_t avail = basalt::platform::available_memory(); avail > 0)
         basalt::log::info("basalt serve", "RAM %.2f GiB free", (double) avail / 1073741824.0);
     return 0;
 }

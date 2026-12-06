@@ -1,5 +1,5 @@
 // src/models/qwen4exp/serve/kv.cpp - kv operations.
-#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 
@@ -20,8 +20,8 @@ int64_t QfnEngine::cache_floor_slots() {
 // cache's tail down to the floor pay for (kv_fit's test; past it a request is refused).  -1 without an elastic KV.
 int64_t QfnEngine::kv_ceiling() {
     if (kv_floor <= 0) return -1;
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise
+    const uint64_t free_b = basalt::core::vram_room();
     int64_t spare = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom());
     if (xcache.segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
@@ -131,8 +131,8 @@ bool QfnEngine::kv_drain(std::string& e) {
 // layer's most-routed expert that no GPU holds and RAM does
 bool QfnEngine::cache_regrow(std::string& e) {
     if (!xcache.segmented() || xcache.mapped_bytes() >= xcache.full_bytes()) return true;
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise
+    const uint64_t free_b = basalt::core::vram_room();
     const int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom();   // (the graphs' room stays free)
     if (room <= 0) return true;
     std::string gerr;
@@ -281,8 +281,8 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     const int64_t headroom = pool_headroom();
     const int64_t reserve_b = ((int64_t) o.vram_reserve_mib << 20) + headroom;
     auto read_room = [&] {
-        size_t free_b = 0, total_b = 0;
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise
+        const uint64_t free_b = basalt::core::vram_room();
         // (signed: below the reserve and the headroom the shrink frees the shortfall as well as the grow)
         return (int64_t) free_b - reserve_b;
     };
@@ -421,8 +421,8 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
 // as for a KV grow, so the graphs are counted in the same budget
 bool QfnEngine::graph_room(uint64_t bytes, std::string& e) {
     if (kv_floor <= 0) return true;
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise
+    const uint64_t free_b = basalt::core::vram_room();
     const int64_t room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20));
     const int64_t add = (int64_t) bytes;
     if (add <= room || !xcache.segmented()) return true;
