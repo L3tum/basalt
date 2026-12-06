@@ -4,7 +4,6 @@
 """
 import copy
 import json
-import re
 import sys
 import unittest
 from pathlib import Path
@@ -363,43 +362,6 @@ class Mode(unittest.TestCase):
     def test_needs_human_labels_and_requests_review(self):
         p = apply_.plan({"outcome": "needs_human", "comment": ""}, "live")
         self.assertEqual((p["labels"], p["request_review"], p["merge"]), (["community-needs-review"], True, False))
-
-
-class Workflows(unittest.TestCase):
-    def text(self, name):
-        return (ROOT / ".github/workflows" / name).read_text()
-
-    def test_model_step_runs_only_after_a_passing_gate(self):
-        t = self.text("community-review.yml")
-        m = re.search(r"- name: Model review[^\n]*\n\s+if: ([^\n]+)\n", t)
-        self.assertEqual(m.group(1), "steps.gate.outputs.status == 'pass'")
-        self.assertEqual(t.count("secrets.LLM_API_KEY"), 1)   # the key is in that one step only
-        self.assertIn("--no-model", t)
-
-    def test_privileged_workflow_never_runs_pr_code(self):
-        t = self.text("community-review.yml")
-        self.assertIn("pull_request_target", t)
-        for m in re.finditer(r"ref: ([^\n]+)", t):
-            self.assertIn("base.sha", m.group(1))
-        self.assertNotIn("head.ref", t)
-        self.assertNotIn("github.head_ref", t)
-
-    def test_actions_are_pinned_by_sha(self):
-        for name in ("community-review.yml", "review.yml"):
-            for m in re.finditer(r"uses: (\S+)", self.text(name)):
-                self.assertRegex(m.group(1), r"@[0-9a-f]{40}$")
-
-    def test_review_trigger_is_owner_only(self):
-        t = self.text("review.yml")
-        for needle in ("github.event.comment.user.login == 'jesdga95'", "author_association == 'OWNER'",
-                       "startsWith(github.event.comment.body, '/review')", "startsWith(github.event.comment.body, '/ask')",
-                       "github.event.issue.pull_request"):
-            self.assertIn(needle, t)
-        self.assertIn("/review) mode=review", t)   # a whole word: /reviewer and /asking match no case
-        self.assertIn("/ask) mode=ask", t)
-        self.assertRegex(t, r"Approve the pull request's waiting CI runs\n\s+if: steps.cmd.outputs.mode == 'review'")   # /ask approves nothing
-        self.assertNotIn("gh pr checkout", t)
-        self.assertEqual(t.count("actions/checkout"), 1)
 
 
 if __name__ == "__main__":

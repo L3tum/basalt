@@ -41,12 +41,17 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt
+
+# The venv comes from requirements.txt alone, so it is installed before the full tree lands: a code-only push
+# reuses this layer instead of re-running pip install.
+COPY requirements.txt /opt/basalt/requirements.txt
+RUN python3 -m venv .venv \
+    && .venv/bin/pip install --no-cache-dir -r requirements.txt
+
 COPY . /opt/basalt/
 
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
-    && cmake --build build -j"$(nproc)" \
-    && python3 -m venv .venv \
-    && .venv/bin/pip install --no-cache-dir -r requirements.txt
+    && cmake --build build -j"$(nproc)"
 
 # ----------------------------------------------------------------- final stage
 FROM nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04

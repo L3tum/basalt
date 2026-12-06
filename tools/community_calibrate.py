@@ -64,7 +64,7 @@ def base_tree(sha, repo="."):
 
 
 def head_files_at(sha, changed, fetch_fn=file_at):
-    """Fetch added and modified run files at `sha`, matching community-review.yml's cap and path filter."""
+    """Fetch added and modified run files at `sha`, applying the gate's row cap and path filter."""
     touched = [path for path, status in changed if status in ("added", "modified")]
     if len(touched) > gate.MAX_NEW_ROWS:
         return {}
