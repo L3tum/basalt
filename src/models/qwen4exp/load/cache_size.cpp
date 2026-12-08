@@ -267,7 +267,7 @@ int cache_size(Context& context) {
                                  "(%lld MiB), about %lld MiB more than this card has free. To make room: a smaller "
                                  "--max-context (the session, mostly its KV cache, takes %lld MiB at %lld tokens), "
                                  "--kv q4_0, a smaller draft vocabulary (the draft head takes "
-                                 "%lld MiB now)%s, images on the CPU%s",
+                                 "%lld MiB now)%s, images on the CPU%s%s",
                          (long long) min_slots, (long long) ((min_slots * blob) >> 20), (long long) short_mib,
                          (long long) session_mib, (long long) o.max_context, (long long) (mtp_bind >> 20),
                          reserve_tip.c_str(), room_tip.c_str(),
@@ -395,13 +395,12 @@ int cache_size(Context& context) {
             if (!auto_cache || attempt - failed >= 6) break;
             cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
             cudaDeviceSynchronize();
-            const uint64_t free_b = basalt::core::vram_room();
+            uint64_t free_b = basalt::core::vram_room();
             const int64_t want = (int64_t) o.vram_reserve_mib << 20;
             // Give free-memory accounting time to settle before giving back resident expert slots.
             for (int settle = 0; settle < 3 && (int64_t) free_b < want - (64ll << 20); ++settle) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
-                size_t fb2 = 0, tb2 = 0;
-                basalt::core::gpu_mem_info(&fb2, &tb2);
+                const uint64_t fb2 = basalt::core::vram_room();   // the same scale the sizing read (budget-aware)
                 if (fb2 > free_b) free_b = fb2;
                 else if (settle > 0) break;
             }

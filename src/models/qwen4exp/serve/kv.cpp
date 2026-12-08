@@ -547,12 +547,13 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e, const char* what, con
                       (double) add / 1048576.0, (long long) before, (long long) xcache.slots(),
                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     if (repro_kv_budget_) {
-        if (const cudaError_t me = basalt::core::gpu_mem_info(&free_b, &total_b); me != cudaSuccess) {
+        size_t recheck_b = 0, total_b = 0;   // host truth: the recheck verifies what the card holds now
+        if (const cudaError_t me = basalt::core::gpu_mem_info(&recheck_b, &total_b); me != cudaSuccess) {
             (void) cudaGetLastError();
             e = std::string(what) + ": the free VRAM recheck failed (" + cudaGetErrorString(me) + ")";
             return false;
         }
-        if (add > kv_vram_room((int64_t) free_b, reserve)) {
+        if (add > kv_vram_room((int64_t) recheck_b, reserve)) {
             e = std::string(what) + ": the cache cut did not leave enough VRAM above the reserve";
             kv_short = true;
             return false;
