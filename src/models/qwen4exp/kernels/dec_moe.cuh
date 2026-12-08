@@ -750,17 +750,55 @@ __device__ __forceinline__ void dm_swiglu_q8(const float* __restrict__ gate, con
     }
 }
 
-// native_down_multi_kernel's body (hb == 20) for block row `rb` of one group (`rows`: the address of its first row),
+// native_down_multi_kernel's body for block row `rb` of one group (`rows`: the address of its first row),
 // from the group's q8_1 rows in s_hq
-// (entry e at s_hq + (e - e0) * 20); row r of entry e lands in s_out[(e - e0) * ROWS + r - rb * R], R the item's
+// (entry e at s_hq + (e - e0) * (n_ff / 32)); row r of entry e lands in s_out[(e - e0) * ROWS + r - rb * R], R the item's
 // rows (dm_down_rows) and ROWS the stride of s_out's entries.  `blob` is the expert's blob (expert_out_scale).
+// Widths other than 640 use the warp-a-row body below.
 template<int TD>
 __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1, const block_q8_1* s_hq,
                                              const NativeExpertLayout& L, int rb, float* s_out, int tid, int ROWS,
                                              unsigned long long blob) {
     const int nb = (int) (L.n_ff / Fmt<TD>::qk);
-    (void) nb;
+    const int hb = (int) (L.n_ff / 32);   // q8_1 blocks of one entry in s_hq (dm_swiglu_q8's stride)
     [[maybe_unused]] const float sc = expert_out_scale<TD>(blob, L, 2);
+    if (L.n_ff != 640) {   // other widths: native_down_multi_kernel's warp-a-row body, 8 rows a pass, R / 8 passes
+        constexpr int R = dm_down_rows<TD>();
+        const int warp = tid >> 5, lane = tid & 31;
+#pragma unroll
+        for (int ps = 0; ps < R / 8; ++ps) {
+            const int rl = ps * 8 + warp, r = rb * R + rl;
+            if (r >= L.n_embd) break;
+            const uint8_t* wr = rows + (size_t) rl * L.d_row;
+            for (int e = e0; e < e1; e += GRP_NC) {
+                const int n = min(GRP_NC, e1 - e), b = (e - e0) * hb;
+                if (n == 1) {
+                    const int off1[1] = { b };
+                    float s1[1];
+                    row_dot_multi<TD, 1, true>(wr, s_hq, off1, 1, nb, lane, s1);
+                    tail_scale<TD>(s1, sc);
+                    if (lane == 0) s_out[(e - e0) * ROWS + rl] = s1[0];
+                } else if (n == 2) {
+                    const int off2[2] = { b, b + hb };
+                    float s2[2];
+                    row_dot_multi<TD, 2, true>(wr, s_hq, off2, 2, nb, lane, s2);
+                    tail_scale<TD>(s2, sc);
+                    if (lane < 2) s_out[(e - e0 + lane) * ROWS + rl] = s2[lane];
+                } else {
+                    int off[GRP_NC];
+#pragma unroll
+                    for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * hb;
+                    float s[GRP_NC];
+                    row_dot_multi<TD, GRP_NC>(wr, s_hq, off, n, nb, lane, s);
+                    tail_scale<TD>(s, sc);
+#pragma unroll
+                    for (int c = 0; c < GRP_NC; ++c)
+                        if (c < n && lane == c) s_out[(e - e0 + c) * ROWS + rl] = s[c];
+                }
+            }
+        }
+        return;
+    }
     if constexpr (kDown40<TD>) {   // K = 40 calls per row: 8 lanes a row
         const int rl = tid >> 3, r = rb * 32 + rl, t = tid & 7;
         if (r >= L.n_embd) return;
@@ -859,7 +897,7 @@ constexpr int kDmSpan = 64;               // down rows per work item
 
 struct DmShared {
     alignas(16) uint32_t grid[2048];                       // the format's codebook grid (stage_iq_grid)
-    alignas(16) block_q8_1 hq[kDmMaxEnt * 20];             // one group's SwiGLU rows (n_ff == 640)
+    alignas(16) block_q8_1 hq[kDmMaxEnt * 20];             // one group's SwiGLU rows (20 q8_1 blocks: n_ff 640; n_ff 512 uses 16)
     alignas(16) float out[kDmMaxEnt * kDmSpan];            // one item's rows per entry
     int32_t ids[kDmCap], kind[kDmCap], first[kDmCap], cnt[kDmCap], gstart[kDmCap], gidx[kDmCap], pos[kDmCap];
     int32_t start[kDmCap + 1], tok[kDmCap], dst[kDmCap];

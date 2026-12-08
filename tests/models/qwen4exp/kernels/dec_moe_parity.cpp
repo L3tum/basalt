@@ -3,8 +3,8 @@
 //     build/dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N]
 //     build/dec_moe_parity --nvfp4 [--bench | --stress N]   (synthetic NVFP4 experts with their scale tail, no GGUF)
 //     build/dec_moe_parity --a3b [--bench]       (the same NVFP4 experts at Qwen4-35B-A3B's widths: 2048 wide, 512-wide
-//                                                 experts, 256 experts top-8, windows of 1..16 rows; CUDA0's tail only,
-//                                                 the peer and VRAM kernels being built for 640-wide experts)
+//                                                 experts, 256 experts top-8, windows of 1..16 rows; the fused VRAM check
+//                                                 at windows of up to kVerifyDmMaxT rows, the most a peer window routes)
 //     build/dec_moe_parity --a3b-kq [--bench]    (Qwen4-35B-A3B's widths with the K-quant pairs of the Unsloth files, CUDA0's tail only)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
 //                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, and
@@ -18,12 +18,14 @@
 //   window      (two cards) 48 rings through the peer kernel: the peer rows vs native_expert_grouped on the peer
 //   peers       two further peers: the route's kinds, every ring and doorbell (one launch, split, glue) vs a CPU
 //               reference, and the combine reading their rows as it reads the first peer's
-// All bitwise. The mixed i-quant / Q5_1 pairs also check group width and a dequantized CPU reference.
+// All bitwise. The mixed i-quant / Q5_1 pairs, and NVFP4 at 2048 x 512, also check group width, the row a
+// token lands in, and a dequantized CPU reference (max absolute and relative error).
 // --bench adds: the VRAM share's grouped call (us, GB/s of expert bytes), and per ring on CUDA0 the route + wait
 // with and without peer entries, alone and behind the VRAM call (what CUDA0 waits for the peer).
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
@@ -204,14 +206,16 @@ void check_iq_q5_reference(const K::NativeExpertLayout& layout, const std::vecto
             const double d = ggml_fp16_to_fp32(scale);
             for (int i = 0; i < 32; ++i) activation[block * 32 + i] = d * (int8_t) encoded[block * 36 + 4 + i];
         }
+        float tail[4] = {1.f, 1.f, 1.f, 0.f};
+        if (layout.gu_type == 40) std::memcpy(tail, blob + layout.bytes - 16, sizeof tail);   // {s_gate, s_up, s_down, 0}
         for (int64_t i = 0; i < FF; ++i) {
-            const double gate = dot(gate_type, blob + i * layout.gu_row, activation.data(), H);
-            const double up = dot(gate_type, blob + layout.up_off + i * layout.up_row, activation.data(), H);
+            const double gate = tail[0] * dot(gate_type, blob + i * layout.gu_row, activation.data(), H);
+            const double up = tail[1] * dot(gate_type, blob + layout.up_off + i * layout.up_row, activation.data(), H);
             hidden[i] = gate / (1.0 + std::exp(-gate)) * up;
         }
         double row_error = 0, row_peak = 0;
         for (int64_t i = 0; i < H; ++i) {
-            const double ref = dot(down_type, blob + layout.down_off + i * layout.d_row, hidden.data(), FF);
+            const double ref = tail[2] * dot(down_type, blob + layout.down_off + i * layout.d_row, hidden.data(), FF);
             const double error = std::fabs(got[(size_t) groups.dst[entry] * H + i] - ref);
             finite = finite && std::isfinite(error);
             row_error = std::max(row_error, error);
@@ -692,7 +696,7 @@ int main(int argc, char** argv) {
         ck(cudaSetDevice(0), "dev0");
 
         // ---- peer math: groups of 1..8 entries, scattered destinations
-        if (!peer_ok) std::printf("  peer math, fused VRAM, two-card window: skipped (their kernels are built for 640-wide experts)\n");
+        if (!peer_ok) std::printf("  peer math, fused VRAM, two-card window: skipped (their kernels take experts up to 640 wide, in 32-value steps)\n");
         for (int d = 0; peer_ok && d < (two ? 2 : 1); ++d) {
             ck(cudaSetDevice(d), "dev");
             Groups G;
@@ -723,8 +727,9 @@ int main(int argc, char** argv) {
             ck(cudaStreamSynchronize(s), "peer math");
             const auto a = down(dv[d].out, (size_t) K::kDmCap * H), b = down(dv[d].out2, (size_t) K::kDmCap * H);
             report(d ? "peer math (device 1)" : "peer math (device 0)", l, ndiff_rows(a, b, rows), rows.size() * H);
-            if (d == 0 && kq && dt == GGML_TYPE_Q5_1 &&
-                (gt == GGML_TYPE_IQ2_S || gt == GGML_TYPE_IQ3_XXS || gt == GGML_TYPE_IQ3_S)) {
+            const bool iq_ref = kq && dt == GGML_TYPE_Q5_1 &&
+                                (gt == GGML_TYPE_IQ2_S || gt == GGML_TYPE_IQ3_XXS || gt == GGML_TYPE_IQ3_S);
+            if (d == 0 && (iq_ref || (nvfp4 && a3b))) {
                 const auto xq = down(static_cast<const uint8_t*>(dv[d].xq), (size_t) MT * H / 32 * 36);
                 check_iq_q5_reference(L, blobs, xq, G, b, l, dv[d].blob);
 
@@ -747,6 +752,23 @@ int main(int argc, char** argv) {
                 ck(cudaStreamSynchronize(s), "singleton peer math");
                 const auto singleton = down(dv[d].out2, (size_t) K::kDmCap * H);
                 report("peer math (alone vs group)", l, ndiff_rows(b, singleton, rows), rows.size() * H);
+                if (nvfp4 && a3b) {
+                    // the same entries, written to other rows: a token's row does not follow its place in the window
+                    std::vector<int32_t> shifted((size_t) e);
+                    for (int i = 0; i < e; ++i) shifted[(size_t) i] = (G.dst[(size_t) i] + 17) % (int) K::kDmCap;
+                    ck(cudaMemcpy(G.d_dst, shifted.data(), shifted.size() * 4, cudaMemcpyHostToDevice), "shift dst");
+                    ck(cudaMemsetAsync(dv[d].out2, 0xff, (size_t) K::kDmCap * H * 4, s), "memset");
+                    K::dec_moe_peer_math_test(L, G.d_ptr, G.d_start, e, G.d_tok, G.d_dst, dv[d].xq, dv[d].scr2,
+                                              dv[d].out2, s);
+                    ck(cudaStreamSynchronize(s), "shifted peer math");
+                    const auto moved = down(dv[d].out2, (size_t) K::kDmCap * H);
+                    size_t differ = 0;
+                    for (int i = 0; i < e; ++i)
+                        for (int64_t c = 0; c < H; ++c)
+                            differ += std::memcmp(&b[(size_t) G.dst[(size_t) i] * H + c],
+                                                  &moved[(size_t) shifted[(size_t) i] * H + c], 4) != 0;
+                    report("peer math (other row)", l, differ, (size_t) e * H);
+                }
             }
         }
         ck(cudaSetDevice(0), "dev0");
@@ -1406,8 +1428,9 @@ int main(int argc, char** argv) {
                 ck(cudaMemcpy(d_plan, &P, sizeof P, cudaMemcpyHostToDevice), "plan back");   // the checks below read it
             }
 
-            // the fused VRAM call vs native_expert_grouped (d_parts2 holds the grouped rows)
-            if (peer_ok) {
+            // the fused VRAM call vs native_expert_grouped (d_parts2 holds the grouped rows); its shared rows hold
+            // kDmMaxEnt entries a group, the most a peer window routes (--a3b windows of 16 rows are CUDA0-only)
+            if (peer_ok && T <= K::kVerifyDmMaxT) {
                 float* d_p3 = dmal<float>((size_t) K::kDmCap * H);
                 ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
                 K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0);
