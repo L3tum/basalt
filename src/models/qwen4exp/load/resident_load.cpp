@@ -88,9 +88,16 @@ int resident_load(Context& context) {
             if (o.resident_pin) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
             resident_headroom += cache_keep;
             const uint64_t extra = base_extra + cache_keep;
-            const uint64_t room_avail = have_hm
-                ? basalt::core::ram_tier_room(hm, ram_res, o.resident_pin, extra)
-                : basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
+            const uint64_t room_avail = basalt::platform::ram_budget_on()
+                ? [&] {
+                      // beside a RAM budget the copy's room is the budget's remaining: the machine's free RAM beside
+                      // it is not the constraint then (fail-closed: an unreadable own usage leaves no room)
+                      bool known = false;
+                      const uint64_t left = basalt::platform::ram_budget(&known);
+                      return known ? left : 0;
+                  }()
+                : have_hm ? basalt::core::ram_tier_room(hm, ram_res, o.resident_pin, extra)
+                          : basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
             const uint64_t copy = resident_copy_target(complement, o.resident_budget, auto_resident_bytes, room_avail, o.resident_pin);
             constexpr double kGiB = 1073741824.0;
             if (have_hm && o.resident_budget > 0 && copy < std::min(o.resident_budget, complement))
