@@ -1,5 +1,6 @@
 // src/core/expert_tier_split.cpp - coordinated RAM-tier and resident-budget sizing across layer-split stages.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/vram_budget.hpp"
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -287,15 +288,12 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
             for (size_t c = 0; c < ns; ++c) {
                 if (!probes[c].unified) continue;
                 const core::OnDevice on(stages[c].device);
-                uint64_t fb = 0, tb = 0;
-                std::string why;
-                if (core::device_memory(-1, fb, tb, why)) {
-                    fb = fb > ref_vram[stages[c].device] ? fb - ref_vram[stages[c].device] : 0;
-                    probes[c].free_b = fb;
-                    probes[c].main_homes = std::min(probes[c].main_homes, stages[c].tier->main_homes_in(probes[c], fb));
-                    if (stages[c].tier->cap_per_layer_ >= 0)
-                        probes[c].main_homes = (int) std::min<int64_t>(probes[c].main_homes, stages[c].tier->cap_per_layer_);
-                }
+                uint64_t fb = core::vram_room();   // the budget's remaining when budgeted, host-truth otherwise
+                fb = fb > ref_vram[stages[c].device] ? fb - ref_vram[stages[c].device] : 0;
+                probes[c].free_b = fb;
+                probes[c].main_homes = std::min(probes[c].main_homes, stages[c].tier->main_homes_in(probes[c], fb));
+                if (stages[c].tier->cap_per_layer_ >= 0)
+                    probes[c].main_homes = (int) std::min<int64_t>(probes[c].main_homes, stages[c].tier->cap_per_layer_);
                 ref_vram[stages[c].device] += stages[c].tier->main_homes_bytes(probes[c], probes[c].main_homes);
             }
         }

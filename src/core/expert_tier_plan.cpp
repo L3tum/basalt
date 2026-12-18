@@ -1,6 +1,7 @@
 // src/core/expert_tier_plan.cpp - the routed-expert tiers' sizing: the base and extra slots, what a prompt borrows and
 // gives back, and the regrowth.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/vram_budget.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/device.hpp"
@@ -448,10 +449,10 @@ bool ExpertTier::resize_weighted_base(uint64_t& free_b, uint64_t room, std::stri
     ++backing_epoch_;
     cache_.close();
     if (!reopen_base(per_layer_, err)) return false;
-    uint64_t total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
+    bool vram_known = false;
+    free_b = core::vram_room(&vram_known);
+    if (!vram_known) {
+        err = core::vram_room_refusal(s_.name);
         return false;
     }
     const int64_t uniform_ext = core::policy::grow_slots(free_b, room, free_floor_, one_each_, per_layer_, n_expert_, cap_per_layer_);
@@ -462,10 +463,10 @@ bool ExpertTier::resize_weighted_base(uint64_t& free_b, uint64_t room, std::stri
 }
 
 bool ExpertTier::plan_ext(std::string& err) {
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
+    bool vram_known = false;
+    const uint64_t free_b = core::vram_room(&vram_known);   // the budget's remaining when budgeted, host-truth otherwise
+    if (!vram_known) {
+        err = core::vram_room_refusal(s_.name);
         return false;
     }
     const bool no_ext_source = homes_.main > 0 && cover_ == 0 && !direct_vram_ssd_ && exact_per_layer_ <= 0;
@@ -504,10 +505,10 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     if (ext_lent_bytes_ > 0) { err = s_.name + ": cannot replan while an ext_ scratch loan is active"; return false; }
     set_free_floor(mib);
     lend_all();
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
+    bool vram_known = false;
+    uint64_t free_b = core::vram_room(&vram_known);   // the budget's remaining when budgeted, host-truth otherwise
+    if (!vram_known) {
+        err = core::vram_room_refusal(s_.name);
         return false;
     }
     base_layer_cap_ = 0;
@@ -517,8 +518,10 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
             : core::policy::reclaim_slots(free_b, reserve_, free_floor_, one_each_, lent_per_layer_);
         if (n >= 1 && !reopen_base(n, err)) return false;   // nothing fits above the new reserve: the slots stay lent
         if (n >= 1) planned_per_layer_ = n;
-        if (!core::device_memory(-1, free_b, total_b, why)) {
-            err = s_.name + ": cannot query the free device memory: " + why;
+        bool vram_known2 = false;
+        free_b = core::vram_room(&vram_known2);   // the budget's remaining when budgeted, host-truth otherwise
+        if (!vram_known2) {
+            err = core::vram_room_refusal(s_.name);
             return false;
         }
     }
@@ -575,11 +578,12 @@ uint64_t ExpertTier::ext_alloc_bytes_for(int64_t per) const {
 }
 
 int64_t ExpertTier::fit_ext_slots(int64_t cap, bool live_fit) const {
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
+    bool vram_known = false;
+    const uint64_t free_b = core::vram_room(&vram_known);
+    if (!vram_known) {
         if (live_fit)
-            basalt::log::warn(s_.area.c_str(), "VRAM expert tier cannot query free memory for regrowth: %s", why.c_str());
+            basalt::log::warn(s_.area.c_str(), "VRAM expert tier cannot query free memory for regrowth: %s",
+                              core::vram_room_refusal(s_.name).c_str());
         return live_fit ? 0 : cap;
     }
     // A prompt can retain mapped direct-file slots even while ext_per_layer_ is zero.
@@ -602,9 +606,9 @@ void ExpertTier::grow_start(bool live_fit) {
         const bool can_widen = ext_per_layer_ < ext_n_ && fit_ext_slots(ext_n_, live_fit) > ext_per_layer_;
         if (!can_widen) {
             if (ext_.mapped_bytes() < ext_.full_mapped_bytes()) {
-                uint64_t free_b = 0, total_b = 0;
-                std::string why;
-                if (core::device_memory(-1, free_b, total_b, why)) {
+                bool vram_known = false;
+                const uint64_t free_b = core::vram_room(&vram_known);
+                if (vram_known) {
                     const int64_t mapped = ext_.mapped_bytes(), lent = ext_.full_mapped_bytes() - mapped;
                     const int64_t prev_slots = ext_.slots();
                     const bool all = free_b >= free_floor_ + (uint64_t) lent;

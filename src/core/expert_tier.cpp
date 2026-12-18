@@ -203,8 +203,9 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
     // the image encoder's cuBLAS handle takes host memory when created, so it is taken before the reading
     if (s_.host.open && !s_.host.open(err)) return false;
     host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
-    if (p.unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {
-        free_b = free_b > planned_vram_on_dev ? free_b - planned_vram_on_dev : 0;
+    if (p.unified && s_.host.open) {
+        const uint64_t fb = core::vram_room();
+        free_b = fb > planned_vram_on_dev ? fb - planned_vram_on_dev : 0;
         p.free_b = free_b;
         p.main_homes = std::min(p.main_homes, main_homes_in(p, free_b));
         p.copies = std::min(p.copies, copies_in(p, free_b));
@@ -330,9 +331,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (homes.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;
         usable = read_usable();
-        uint64_t fb = 0, tb = 0;
-        std::string why;
-        if (p.unified && core::device_memory(-1, fb, tb, why)) {
+        if (p.unified) {
+            const uint64_t fb = core::vram_room();
             p.free_b = fb;
             p.main_homes = std::min(p.main_homes, main_homes_in(p, fb));
             if (cap_per_layer_ >= 0) p.main_homes = (int) std::min<int64_t>(p.main_homes, cap_per_layer_);
@@ -363,12 +363,9 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                                      (homes.ram == 0 || (cap_per_layer_ < 0 && s_.resident_budget == 0));
         if (want_direct_ssd && open_direct_staging(p.max_blob)) {
             direct_vram_ssd_ = true;
-            uint64_t direct_free = 0, direct_total = 0;
-            std::string direct_why;
-            if (core::device_memory(-1, direct_free, direct_total, direct_why)) {
-                p.main_homes = std::min(p.main_homes, main_homes_in(p, direct_free));
-                if (cap_per_layer_ >= 0) p.main_homes = (int) std::min<int64_t>(p.main_homes, cap_per_layer_);
-            }
+            const uint64_t direct_free = core::vram_room();
+            p.main_homes = std::min(p.main_homes, main_homes_in(p, direct_free));
+            if (cap_per_layer_ >= 0) p.main_homes = (int) std::min<int64_t>(p.main_homes, cap_per_layer_);
             ram_slots = 0;
             homes = core::policy::plan_homes(n_expert_, p.main_homes, p.peer_slots, /*ram_slots=*/0, ram_cap);
             if (homes.file == 0) {

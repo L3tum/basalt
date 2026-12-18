@@ -227,9 +227,9 @@ int ExpertTier::most_off_without_ext(int main_layers) const {
 
 bool ExpertTier::lend_ext(uint64_t base_need, int main_layers, uint64_t slot_bytes, int stage_cap) {
     if (!can_lend_ext() || slot_bytes == 0) return false;
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) return false;
+    bool vram_known = false;
+    const uint64_t free_b = core::vram_room(&vram_known);
+    if (!vram_known) return false;
     settle();
     if (tier_failed_) return false;
 
@@ -344,9 +344,9 @@ bool ExpertTier::lend_ext(uint64_t base_need, int main_layers, uint64_t slot_byt
 bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int staged_layers) {
     if (tier_failed_ || (!scratch && lent_bytes_) || ext_lent_bytes_ || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid())
         return false;
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) return false;
+    bool vram_known = false;
+    uint64_t free_b = core::vram_room(&vram_known);
+    if (!vram_known) return false;
     free_b += lent_bytes_;
     return core::lend_with_deferred_cancel(
         has_deferred_restore(), [&] { return finish_deferred_restore(/*cancel_queued=*/true); },
@@ -576,10 +576,10 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
     if (base_partial || ext_partial) {   // a bounded lend: map the unmapped tail(s) again
         const uint64_t keep = (v8_tier && token_ > 0) ? std::max(free_floor_, reclaim_room) : (reclaim_room + free_floor_);
         if (base_partial) {
-            uint64_t free_b = 0, total_b = 0;
-            std::string why;
-            if (!core::device_memory(-1, free_b, total_b, why)) {
-                err = s_.name + ": cannot query the free device memory: " + why;
+            bool vram_known = false;
+            const uint64_t free_b = core::vram_room(&vram_known);
+            if (!vram_known) {
+                err = core::vram_room_refusal(s_.name);
                 return false;
             }
             const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_mapped_bytes() - mapped;
@@ -596,10 +596,10 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
         }
         bool ext_tail_zeroed = false;
         if (ext_partial && cache_.mapped_bytes() >= cache_.full_mapped_bytes()) {
-            uint64_t free_b = 0, total_b = 0;
-            std::string why;
-            if (!core::device_memory(-1, free_b, total_b, why)) {
-                err = s_.name + ": cannot query the free device memory: " + why;
+            bool vram_known = false;
+            const uint64_t free_b = core::vram_room(&vram_known);
+            if (!vram_known) {
+                err = core::vram_room_refusal(s_.name);
                 return false;
             }
             const int64_t mapped = ext_.mapped_bytes(), lent = ext_.full_mapped_bytes() - mapped;
@@ -634,9 +634,9 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
     }
     const bool tiered_copies = homes_.main == 0 && any_per_expert();
     if (lent_per_layer_ == 0 && per_layer_ > 0 && per_layer_ < planned_per_layer_) {
-        uint64_t free_b = 0, total_b = 0;
-        std::string why;
-        if (core::device_memory(-1, free_b, total_b, why)) {
+        bool vram_known = false;
+        const uint64_t free_b = core::vram_room(&vram_known);
+        if (vram_known) {
             const uint64_t scratch_b = (uint64_t) fetch_scratch_banks_ * fetch_scratch_bank_bytes_;
             const uint64_t avail = free_b + (uint64_t) cache_.mapped_bytes() + scratch_b;
             const int64_t could = tiered_copies
@@ -650,10 +650,10 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, boo
         return true;
     }
     const int64_t want = std::max(lent_per_layer_, planned_per_layer_);
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) {
-        err = s_.name + ": cannot query the free device memory: " + why;
+    bool vram_known = false;
+    const uint64_t free_b = core::vram_room(&vram_known);
+    if (!vram_known) {
+        err = core::vram_room_refusal(s_.name);
         return false;
     }
     const int64_t n = tiered_copies

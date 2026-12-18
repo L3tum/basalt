@@ -564,7 +564,8 @@ int sessions(Context& context) {
                 // Non-lazy slots allocate their full K/V up front; stop before starving the reserve, runtime
                 // workspaces and minimum working expert cache on this card.
                 if (lazy == nullptr) {
-                    size_t fb = 0, tb = 0;
+                    // the primary card's reading is the budget's remaining when budgeted (a slot session must fit
+                    // beside it, as everything else plans); a stage's card is a peer and keeps the host truth
                     int active = -1;
                     const bool on_card = !tp_on || (cudaGetDevice(&active) == cudaSuccess && active == dev);
                     if (tp_on && on_card && b == 1) {
@@ -572,7 +573,12 @@ int sessions(Context& context) {
                         if (o.prefill_chunk > 0 && !basalt::prefill::Gemm::prepare_handle(err)) return fatal_start_error(err);
                         basalt::core::Verifier::prepare_device();
                     }
-                    if (on_card && basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess) {
+                    size_t fb = ~size_t{0}, tb = 0;
+                    if (on_card) {
+                        if (k == 0) fb = (size_t) basalt::core::vram_room();
+                        else if (basalt::core::gpu_mem_info(&fb, &tb) != cudaSuccess) fb = ~size_t{0};
+                    }
+                    if (fb != ~size_t{0}) {
                         const uint64_t keep_b = keep_for_slots(b + 1);
                         const uint64_t allocation = tp_on ? basalt::core::cuda_malloc_bytes(bytes) : bytes;
                         if (tp_on)

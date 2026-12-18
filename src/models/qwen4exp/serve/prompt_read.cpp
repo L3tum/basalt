@@ -4,6 +4,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "admission.hpp"
@@ -434,8 +435,9 @@ std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk, int64_t token
     if (need == 0) return std::nullopt;
     // a held region passes unless a read of several chunks may have taken it with the one-chunk headroom
     if (p.own_bytes >= need && (o.batch > 1 || tokens <= chunk)) return 0;
-    size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+    bool read_ok = false;
+    const uint64_t free_b = basalt::core::vram_room(&read_ok);   // the budget's remaining when budgeted, host-truth otherwise
+    if (!read_ok) {
         (void) cudaGetLastError();
         return std::nullopt;
     }

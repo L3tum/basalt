@@ -1,6 +1,7 @@
 // src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, the slot classes of a layer and
 // the seeding of the base slots.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/ram_classes.hpp"
 #include "basalt/core/profile_learning.hpp"
 #include "basalt/platform/clock.hpp"
@@ -458,9 +459,9 @@ bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
             }
         }
         if (!dev_downs.empty()) {
-            uint64_t free_b = 0, total_b = 0;
-            std::string why;
-            if (!core::device_memory(-1, free_b, total_b, why) || free_b <= down_bytes) {
+            bool vram_known = false;
+            const uint64_t free_b = core::vram_room(&vram_known);
+            if (!vram_known || free_b <= down_bytes) {
                 basalt::log::warn(s_.area.c_str(),
                                   "sparse column-major W_down disabled: insufficient free VRAM (%llu bytes for %zu)",
                                   (unsigned long long) free_b, down_bytes);

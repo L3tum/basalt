@@ -1,6 +1,7 @@
 // src/core/expert_tier_promo_stage.cpp - fetch scratch banks, pinned host ring for pageable RAM promotion staging,
 // and promotion eligibility checks.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/vram_budget.hpp"
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/profile_learning.hpp"
@@ -20,9 +21,9 @@ void ExpertTier::open_fetch_scratch(bool after_reclaim) {
     if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr ||
         direct_vram_ssd_ || s_.diag_tier_frozen || cover_ <= 0 || (reads_.is_open() && !s_.fetch_spill_hits))
         return;
-    uint64_t free_b = 0, total_b = 0;
-    std::string why;
-    if (!core::device_memory(-1, free_b, total_b, why)) return;
+    bool vram_known = false;
+    const uint64_t free_b = core::vram_room(&vram_known);
+    if (!vram_known) return;
     const uint64_t headroom = after_reclaim ? (64ull << 20) : (192ull << 20);
     const uint64_t keep = free_floor_ + headroom;
     if (free_b <= keep) return;
