@@ -501,7 +501,8 @@ function gpuDetail(g) {
 function gpuRich(g, h, name, cls) {
   return `<div class="gpu ${cls}"><div class="gh"><span class="gn">${esc(name)}</span><span class="gm">${gpuMeta(g)}</span></div>`
     + `<div class="gch3">${sbLoad(tail(h.util), g.util)}${sbPower(tail(h.power), g.power, g.power_limit)}${sbTemp(tail(h.temp), g.temp)}</div>`
-    + `<section class="vb"><h4>${esc(BTI18N.t('hardware.vram'))} <span>${gib(g.mem_used)} / ${gib(g.mem_total)} GiB${g.vram_engine ? ` · ${esc(BTI18N.t('hardware.engineVram', { own: gib(g.vram_engine.own), budget: gib(g.vram_engine.budget) }))}` : ""}</span></h4>${vramSplit(g, cls === "one" ? 960 : 455)}</section>${gpuDetail(g)}</div>`;
+    + `<section class="vb"><h4>${esc(BTI18N.t('hardware.vram'))} <span>${gib(g.mem_used)} / ${gib(g.mem_total)} GiB</span></h4>${vramSplit(g, cls === "one" ? 960 : 455)}`
+    + `${g.vram_engine ? `<p class="veng">${esc(BTI18N.t('hardware.engineVram', { own: gib(g.vram_engine.own), budget: gib(g.vram_engine.budget) }))}</p>` : ""}</section>${gpuDetail(g)}</div>`;
 }
 function gpuFoot(g) {
   const sm = g.sm_clock, h2d = g.h2d_gbps, held = g.expert_slots;

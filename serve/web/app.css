@@ -456,6 +456,8 @@ table.mini td { padding: 4px 8px 4px 0; line-height: 16px; border-top: 1px solid
 .cells dd .u { font-weight: 400; font-size: var(--fs-meta); }
 .hw-s .cells { grid-template-columns: 1fr 1fr; }
 .gpu .vb { display: flex; flex-direction: column; gap: 8px; }
+/* the engine's own VRAM against its budget, under the card's split bar (the card's readings count every process) */
+.gpu .vb .veng { margin: -6px 0 0; text-align: end; font: 400 var(--fs-meta)/1.2 var(--font-sans); color: var(--fg-3); }
 .hw { height: 100%; align-content: start; display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 56px; }
 .hw-g, .hw-s { min-height: 0; }
 .hw-s { display: flex; flex-direction: column; gap: clamp(12px, calc(2.4 * var(--vh)), 26px); }
