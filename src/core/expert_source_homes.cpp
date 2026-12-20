@@ -226,9 +226,9 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
         reserve = 0;
     } else {
         avail = basalt::platform::host_available_memory(hm) ? (pin ? hm.pinnable : hm.available) : 0;
-        reserve = plan_reserve(basalt::platform::ram_reserve());
+        reserve = top_up_reserve(basalt::platform::ram_reserve());
     }
-    if (avail == 0) return 0;
+    if (avail <= reserve) return 0;
     // the experts no tier holds; what of them stays in the file keeps the file cache's floor free beside the reserve
     uint64_t want = 0;
     for (int32_t l = 0; l < (int32_t) n_layers_; ++l)
