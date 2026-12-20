@@ -8,6 +8,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 
@@ -111,11 +112,7 @@ uint64_t Session::kv_room_wanted(int64_t positions) {
     core::ExpertTier* const t = m_.tier();
     if (!t) return 0;
     const core::OnDevice on(m_.device());
-    size_t free_b = 0, total_b = 0;
-    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-        cudaGetLastError();
-        return 0;
-    }
+    const uint64_t free_b = core::vram_room();   // the budget's remaining when budgeted, host truth otherwise; 0 when the reading is unreadable, as before
     const uint64_t grow = positions > backed_ ? pk_.growth(positions) : 0;
     const uint64_t after = free_b > grow ? free_b - grow : 0;
     if (const uint64_t closed = t->closed_wanted(after); closed > 0) return closed;

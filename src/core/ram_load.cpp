@@ -379,7 +379,14 @@ uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uin
     if (!host_vmm_pin_budget(budget, why, true)) return 0;
     const uint64_t host_cap = host_vmm_cap(budget, true);
     const uint64_t ram = bytes - homes;
-    const uint64_t ram_room = ram_tier_room(platform::pinnable_memory(), platform::ram_reserve(), true);
+    uint64_t ram_room = ram_tier_room(platform::pinnable_memory(), platform::ram_reserve(), true);
+    // beside a RAM budget the engine's own usage is the constraint, not the machine's pinnable RAM: cap the room
+    // at the budget's remaining (an unreadable own usage leaves none, fail-closed)
+    if (platform::ram_budget_on()) {
+        bool known = false;
+        const uint64_t left = platform::ram_budget(&known);
+        ram_room = known ? std::min(ram_room, left) : 0;
+    }
     // Each byte given back adds one byte to RAM but raises the peer's pin limit by kNvmlPinRatio bytes.
     // Stop at the host limit even if part of the tier must remain pageable. Leave one unit for rounding.
     uint64_t extra = 0;

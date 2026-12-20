@@ -6,6 +6,7 @@
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
@@ -129,9 +130,16 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra) {
     floor_shapes_.clear();
     std::vector<model::KvFloorAt> at;
     for (int c = 0; c < cut_.cards(); ++c) {
-        size_t free_b = 0, total_b = 0;
-        {
+        // the primary card's budget remaining when budgeted (its part and its spare come out of it), each peer's
+        // own free VRAM as before; an unreadable primary reading refuses the split (fail-closed)
+        bool vram_known = false;
+        uint64_t free_b = 0;
+        if (c == 0) {
+            free_b = core::vram_room(&vram_known);
+            if (!vram_known) return {model::Status::Error, core::vram_room_refusal("museglimmer")};
+        } else {
             const core::OnDevice on(device_of(c));
+            size_t total_b = 0;
             core::gpu_mem_info(&free_b, &total_b);
         }
         const uint64_t spare = c == 0 ? reserve + vision_extra : kSplitMargin;

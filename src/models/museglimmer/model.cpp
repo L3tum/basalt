@@ -10,6 +10,7 @@
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
@@ -366,8 +367,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     pools_.clear();
     for (int c = 0; c < cut_.cards(); ++c) pools_.push_back(std::make_unique<core::SharedKvPool>());
     if (cut_.split()) return split_fit(want, vision_extra);
-    size_t free_b = 0, total_b = 0;
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    // the budget's remaining when budgeted, host truth otherwise; an unreadable reading refuses the start (fail-closed)
+    bool vram_known = false;
+    const uint64_t free_b = basalt::core::vram_room(&vram_known);
+    if (!vram_known) return fail(basalt::core::vram_room_refusal("museglimmer"));
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
     program::log_vram_reserve("basalt museglimmer", reserve);
@@ -464,9 +467,16 @@ uint64_t MuseGlimmerModel::position_bytes(int card) const {
 }
 
 uint64_t MuseGlimmerModel::pool_room(int card) const {
-    size_t free_b = 0, total_b = 0;
-    const core::OnDevice on(device_of(card));
-    basalt::core::gpu_mem_info(&free_b, &total_b);
+    // the primary card's budget remaining when budgeted (the pool's growth spends it), each peer's own free VRAM
+    // as before; an unreadable primary reading leaves no room (fail-closed)
+    bool known = false;
+    const uint64_t free_b = card == 0 ? basalt::core::vram_room(&known) : [&] {
+        const core::OnDevice on(device_of(card));
+        size_t free_b = 0, total_b = 0;
+        basalt::core::gpu_mem_info(&free_b, &total_b);
+        return free_b;
+    }();
+    if (card == 0 && !known) return 0;
     const uint64_t spare = pool_spares_[(size_t) card];
     return free_b > spare ? free_b - spare : 0;
 }

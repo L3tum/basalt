@@ -1,6 +1,7 @@
 // src/models/museglimmer/session_prompt.cpp - a Muse Glimmer session's prompt: the chunks of the canonical grid.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/vision/video.hpp"
 
 namespace basalt::models::museglimmer {
@@ -76,8 +77,7 @@ model::Result Session::lend_encoder() {
     const uint64_t spare = m_.card_spare();
     enc.set_lender({[sh, spare](uint64_t want, std::string& e) {
                         sh->prompt.park();
-                        size_t free_b = 0, total_b = 0;
-                        cudaMemGetInfo(&free_b, &total_b);
+                        const uint64_t free_b = basalt::core::vram_room();   // the budget's remaining when budgeted, host truth otherwise; 0 when the reading is unreadable
                         if (free_b >= want + spare) return true;
                         std::string ue;
                         if (!sh->prompt.unpark(ue)) basalt::log::error("basalt museglimmer", "the prompt path's buffers: %s", ue.c_str());

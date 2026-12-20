@@ -316,9 +316,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // several reads the same numbers. Their streams were lent room above where the tier could give it; else the room left.
     int pass = 1;
     if (most > 0 && rows > rows_) {
-        size_t free_b = 0, total_b = 0;
-        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-            err = "cannot query free memory for prompt passes";
+        // the budget's remaining when budgeted, host truth otherwise; an unreadable reading refuses the start (fail-closed)
+        bool read_ok = false;
+        uint64_t free_b = core::vram_room(&read_ok);
+        if (!read_ok) {
+            err = core::vram_room_refusal("the prompt passes");
             return false;
         }
         const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot;
