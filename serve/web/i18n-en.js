@@ -114,6 +114,7 @@ window.BASALT_LOCALES.en = {
   "hardware.meanLoad": "Mean load",
   "ui.experts": "Experts",
   "ui.other": "Other",
+  "hardware.engineVram": "Engine {own} / {budget} GiB",
   "hardware.free": "Free",
   "hardware.smClock": "SM clock",
   "hardware.memoryClock": "Memory clock",
