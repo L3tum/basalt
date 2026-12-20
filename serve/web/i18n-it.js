@@ -98,6 +98,7 @@ window.BASALT_LOCALES.it = {
   "hardware.meanLoad": "Carico medio",
   "ui.experts": "Esperti",
   "ui.other": "Altro",
+  "hardware.engineVram": "Motore {own} / {budget} GiB",
   "hardware.free": "Libera",
   "hardware.smClock": "Clock SM",
   "hardware.memoryClock": "Clock memoria",

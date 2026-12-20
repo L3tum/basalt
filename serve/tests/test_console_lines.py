@@ -194,6 +194,17 @@ class Hardware(unittest.TestCase):
                          "skipped_refills": {"no_source_mapping": 1, "source_in_flight": 2, "destination_mapped": 3,
                                              "missing_host_copy": 4, "destination_in_flight": 5}})
 
+    def test_the_engine_own_vram_shows_on_the_budgeted_card(self):
+        # `INFO vram_own= vram_budget= vram_bus=`: the engine's own VRAM against its budget, on the budgeted card only
+        now = {"gpus": [{"index": 0, "mem_used": 77 << 30}, {"index": 1, "mem_used": 8 << 30}]}
+        static = {"gpus": [{"index": 0, "bus": "0000:01:00.0"}, {"index": 1, "bus": "00000000:08:00.0"}]}
+        info = {"vram_own": 69632, "vram_budget": 72000, "vram_bus": "0000:08:00.0"}
+        main, engine_card = hardware_view(now, static, info, {}, [])["gpus"]
+        self.assertNotIn("vram_engine", main)
+        self.assertEqual(engine_card["vram_engine"], {"own": 69632 << 20, "budget": 72000 << 20})
+        self.assertNotIn("vram_engine", hardware_view(now, static, {"vram_budget": 72000}, {}, [])["gpus"][0])
+        self.assertNotIn("vram_engine", hardware_view(now, static, {}, {}, [])["gpus"][0])
+
     def test_a_kv_floor_shows_in_the_kv_part(self):
         # a KV floor held from start (--kv-pool N): the engine counts its unmapped pages in the card's KV figure
         info = {"cards": "0000:01:00.0/6348/-/6348/20480;0000:08:00.0/9000/-/28000/0"}

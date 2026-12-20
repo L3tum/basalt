@@ -362,9 +362,13 @@ def engine_facts(info: dict) -> tuple[dict, list[list[int]]]:
 def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[list[int]]) -> dict:
     """The sampler's reading with what needs the engine: each card's experts, measured link and VRAM split (the expert
     slots, the KV cache when the engine says, and the rest of what is in use: weights, workspaces, other processes), the
-    load of each L3 group of processors (a CCD), and used RAM split into the engine's expert tier and the rest."""
+    load of each L3 group of processors (a CCD), and used RAM split into the engine's expert tier and the rest.  The
+    budgeted card also carries the engine's own VRAM reading against its budget (`vram_engine`), what the card's own
+    readings cannot say: their `used` counts every process."""
     hw = dict(now)
     bus = {g.get("index"): norm_bus(g.get("bus")) for g in static.get("gpus") or []}
+    own, budget = info.get("vram_own"), info.get("vram_budget")
+    engine_bus = norm_bus(info.get("vram_bus"))
     gpus = []
     for g in hw.get("gpus") or []:
         c = cards.get(bus.get(g.get("index")), {})
@@ -373,6 +377,8 @@ def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[lis
             kv = c["kv"] or 0
             parts = {"experts": c["experts"], "kv": c["kv"], "other": max(0, used - c["experts"] - kv)}
         gpu = {**g, "expert_slots": c.get("expert_slots"), "h2d_gbps": c.get("h2d_gbps"), "vram_parts": parts}
+        if engine_bus and bus.get(g.get("index")) == engine_bus and isinstance(own, int) and isinstance(budget, int):
+            gpu["vram_engine"] = {"own": own << 20, "budget": budget << 20}
         if "peer_slots" in c:
             gpu["peer_slots"] = c["peer_slots"]
         gpus.append(gpu)

@@ -98,6 +98,7 @@ window.BASALT_LOCALES.fr = {
   "hardware.meanLoad": "Charge moyenne",
   "ui.experts": "Experts",
   "ui.other": "Autre",
+  "hardware.engineVram": "Moteur {own} / {budget} GiB",
   "hardware.free": "Libre",
   "hardware.smClock": "Fréquence SM",
   "hardware.memoryClock": "Fréquence mémoire",

@@ -98,6 +98,7 @@ window.BASALT_LOCALES.ar = {
   "hardware.meanLoad": "متوسط الحمل",
   "ui.experts": "الخبراء",
   "ui.other": "أخرى",
+  "hardware.engineVram": "المحرك {own} / {budget} GiB",
   "hardware.free": "غير المستخدم",
   "hardware.smClock": "تردد SM",
   "hardware.memoryClock": "تردد الذاكرة",

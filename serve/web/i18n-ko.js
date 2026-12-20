@@ -98,6 +98,7 @@ window.BASALT_LOCALES.ko = {
   "hardware.meanLoad": "평균 부하",
   "ui.experts": "전문가",
   "ui.other": "기타",
+  "hardware.engineVram": "엔진 {own} / {budget} GiB",
   "hardware.free": "여유 VRAM",
   "hardware.smClock": "SM 클럭",
   "hardware.memoryClock": "메모리 클럭",

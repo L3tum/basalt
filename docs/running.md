@@ -381,7 +381,8 @@ Basalt refuses settings that would leave the machine without memory, and never s
   allocate, now inside the budget; the budget never raises the reserve. Peer cards are not budgeted: they keep
   `--peer-reserve-mib` against their own card's free VRAM. A budget above the card's total VRAM is refused, naming both
   numbers. While it runs, the engine also reports its own usage against that budget as INFO facts: `vram_own` and
-  `vram_budget` in MiB, beside the budgeted card's PCI address `vram_bus`. With the budget on, host-free VRAM may
+  `vram_budget` in MiB, beside the budgeted card's PCI address `vram_bus`, and the console shows the pair beside that
+  card's VRAM bar. With the budget on, host-free VRAM may
   legitimately drop below the driver-paging floor: the budget's own cap replaces the floor's purpose, and the driver's
   page reclaim remains the last line.
 - `own_vram()` is a baseline diff: the engine's own VRAM usage is the primary card's free VRAM at startup minus what is

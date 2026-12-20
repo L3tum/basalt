@@ -98,6 +98,7 @@ window.BASALT_LOCALES.tr = {
   "hardware.meanLoad": "Ortalama yük",
   "ui.experts": "Uzmanlar",
   "ui.other": "Diğer",
+  "hardware.engineVram": "Motor {own} / {budget} GiB",
   "hardware.free": "Boş",
   "hardware.smClock": "SM saati",
   "hardware.memoryClock": "Bellek saati",

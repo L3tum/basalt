@@ -98,6 +98,7 @@ window.BASALT_LOCALES.zh = {
   "hardware.meanLoad": "平均负载",
   "ui.experts": "专家",
   "ui.other": "其他",
+  "hardware.engineVram": "引擎 {own} / {budget} GiB",
   "hardware.free": "空闲",
   "hardware.smClock": "SM 频率",
   "hardware.memoryClock": "显存频率",

@@ -98,6 +98,7 @@ window.BASALT_LOCALES.ru = {
   "hardware.meanLoad": "Средняя загрузка",
   "ui.experts": "Эксперты",
   "ui.other": "Прочее",
+  "hardware.engineVram": "Движок {own} / {budget} GiB",
   "hardware.free": "Свободно",
   "hardware.smClock": "Частота SM",
   "hardware.memoryClock": "Частота памяти",
