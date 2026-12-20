@@ -58,6 +58,8 @@ bool init_vram_budget(int primary_device, std::string& err) {
     return true;
 }
 
+int vram_budget_device() { return g_vram_baseline_device.load(); }
+
 uint64_t own_vram(bool* known) {
     if (known) *known = false;
     if (!vram_budget_on() || !g_vram_baseline.load()) return 0;

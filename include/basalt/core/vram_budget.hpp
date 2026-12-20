@@ -25,6 +25,9 @@ bool init_vram_budget(int primary_device, std::string& err);
 /// The VRAM the engine holds on the primary card since the baseline (bytes; 0 when the reading is unknown).
 uint64_t own_vram(bool* known = nullptr);
 
+/// The CUDA ordinal the budget's baseline was taken on, the primary card (-1 before init_vram_budget).
+int vram_budget_device();
+
 /// The VRAM the engine may use on the currently selected CUDA device (bytes):
 /// - budget on and this is the primary card: the budget minus own_vram() (the budget's remaining);
 /// - budget on but this card is not the one the budget covers, or budget off: the device's free VRAM, host-truth

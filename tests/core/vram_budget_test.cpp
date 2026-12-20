@@ -42,7 +42,9 @@ int main() {
         basalt::core::set_vram_budget(budget);
         std::string err;
         check(basalt::core::vram_budget_on(), "budget on");
+        check(basalt::core::vram_budget_device() < 0, "before the capture no card is named");
         check(basalt::core::init_vram_budget(0, err), "the baseline capture");
+        check(basalt::core::vram_budget_device() == 0, "the capture names the budgeted card");
 
         bool known = false;
         const uint64_t room0 = basalt::core::vram_room(&known);
