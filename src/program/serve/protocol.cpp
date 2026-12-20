@@ -523,7 +523,8 @@ void Runtime::note_free_vram() {
 
 int Runtime::announce() {
     print_info();
-    if (const std::string vram = vram_own_line(); !vram.empty()) {   // once at the start, so an idle engine reports it too
+    // once at the start, so an engine that never gets a request reports its figures too
+    if (const std::string vram = vram_own_line(); !vram.empty()) {
         vram_sent_ = vram;
         std::printf("%s\n", vram.c_str());
         std::fflush(stdout);

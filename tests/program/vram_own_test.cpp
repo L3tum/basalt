@@ -1,5 +1,5 @@
-// The engine's own VRAM line (vram_own.hpp, CPU only): the figures as the console reads them, the own figure floored to
-// its step so a decode round's few MiB do not add a line to the log, and the card's address left out when it is unknown.
+// The engine's own VRAM line (vram_own.hpp, CPU only): the figures as the console reads them, the own figure floored
+// to its step so a round's few MiB add no line to the log, and the address left out when it is unknown.
 #include "vram_own.hpp"
 
 #include <cstdio>
