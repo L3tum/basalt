@@ -568,9 +568,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     asked_ = 1;
     if (boundary_ < 0 && most > 0 && total_rows > rows_) {
         asked_ = whole();
-        size_t free_b = 0, total_b = 0;
-        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-            err = "cannot query free memory for prompt passes";
+        bool read_ok = false;
+        uint64_t free_b = core::vram_room(&read_ok);
+        if (!read_ok) {
+            err = core::vram_room_refusal("the prompt passes");
             return false;
         }
         // The buffers take their products' shared layout, savings() less than own (the full budget the start's placement keeps):

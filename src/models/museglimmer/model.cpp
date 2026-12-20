@@ -11,6 +11,7 @@
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
@@ -610,14 +611,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         }
     }
     if (!place_layers(card_reads)) return fail(err);
-    size_t free_b = 0, total_b = 0;
-    const auto measure = [&]() -> model::Result {
-        const cudaError_t mem_err = basalt::core::gpu_mem_info(&free_b, &total_b);
-        if (mem_err == cudaSuccess) return {};
-        (void) cudaGetLastError();
-        return fail(std::string("cannot query free VRAM: ") + cudaGetErrorString(mem_err));
-    };
-    if (auto r = measure(); !r.ok()) return r;
+    bool vram_known = false;
+    const uint64_t free_b = basalt::core::vram_room(&vram_known);
+    if (!vram_known) return fail(basalt::core::vram_room_refusal("museglimmer"));
     program::log_vram_reserve("basalt museglimmer", reserve);
     const uint64_t spare = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
@@ -814,12 +810,16 @@ uint64_t MuseGlimmerModel::host_position_bytes(int card) const {
 }
 
 uint64_t MuseGlimmerModel::pool_room(int card) const {
-    size_t free_b = 0, total_b = 0;
-    const core::OnDevice on(device_of(card));
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return 0;
-    }
+    // the primary card's budget remaining when budgeted (the pool's growth spends it), each peer's own free VRAM
+    // as before; an unreadable primary reading leaves no room (fail-closed)
+    bool known = false;
+    const uint64_t free_b = card == 0 ? basalt::core::vram_room(&known) : [&] {
+        const core::OnDevice on(device_of(card));
+        size_t free_b = 0, total_b = 0;
+        basalt::core::gpu_mem_info(&free_b, &total_b);
+        return free_b;
+    }();
+    if (card == 0 && !known) return 0;
     const uint64_t spare = pool_spares_[(size_t) card];
     return free_b > spare ? free_b - spare : 0;
 }

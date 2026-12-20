@@ -7,6 +7,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/vision/preprocess.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/vision/video.hpp"
 #include "models/museglimmer/image_pair_plan.hpp"
 
@@ -147,8 +148,7 @@ model::Result Session::lend_encoder() {
     enc.set_lender({[this, sh, spare, drop_graphs](uint64_t want, std::string& e) {
                         if (drop_graphs) clear_graphs();
                         sh->prompt.park();
-                        size_t free_b = 0, total_b = 0;
-                        core::gpu_mem_info(&free_b, &total_b);
+                        const uint64_t free_b = basalt::core::vram_room();   // the budget's remaining when budgeted, host truth otherwise; 0 when the reading is unreadable
                         if (free_b >= want + spare) return true;
                         std::string ue;
                         if (!sh->prompt.unpark(ue)) basalt::log::error("basalt museglimmer", "the prompt path's buffers: %s", ue.c_str());
