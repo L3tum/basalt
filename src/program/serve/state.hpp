@@ -261,6 +261,7 @@ public:
     virtual std::vector<CardFacts> card_facts() { return {}; }
     virtual void stats_peer_slots() {}
     std::string cards_sent_{};
+    std::string vram_sent_{};   ///< the last `INFO vram_own=` line, sent again only when its figures change
     /// A decode window of `slot` (see ConsoleStats::window); around a window or a batch round, its lookups.
     void stats_window(int slot, int offered, int accepted, int tokens) {
         stats.window(slot, offered, accepted, tokens);

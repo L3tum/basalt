@@ -2,6 +2,7 @@
 #include "basalt/core/vram_budget.hpp"
 #include "basalt/protocol.hpp"
 #include "state.hpp"
+#include "vram_own.hpp"
 #include "basalt_git.h"
 #include "basalt_version.h"
 #include "basalt/platform/cpu.hpp"
@@ -522,6 +523,11 @@ void Runtime::note_free_vram() {
 
 int Runtime::announce() {
     print_info();
+    if (const std::string vram = vram_own_line(); !vram.empty()) {   // once at the start, so an idle engine reports it too
+        vram_sent_ = vram;
+        std::printf("%s\n", vram.c_str());
+        std::fflush(stdout);
+    }
     {
         std::string ends;
         for (const int64_t id : o.eos_ids) ends += (ends.empty() ? "" : ",") + std::to_string((long long) id);

@@ -4,6 +4,7 @@
 #include "sleep_order.hpp"
 #include "trace_reply.hpp"
 #include "../cli/tokens.hpp"
+#include "vram_own.hpp"
 
 namespace basalt::program::serve {
 
@@ -155,6 +156,11 @@ void Runtime::stats_tick(bool force) {
     if (!cards.empty() && cards != cards_sent_) {
         cards_sent_ = cards;
         out += "INFO cards=" + cards + "\n";
+    }
+    const std::string vram = vram_own_line();
+    if (!vram.empty() && vram != vram_sent_) {
+        vram_sent_ = vram;
+        out += vram + "\n";
     }
     if (out.empty()) return;
     std::fputs(out.c_str(), stdout);
