@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -13,6 +14,14 @@ namespace basalt::models::qwen4exp::serve {
 
 inline constexpr float kPeerHeldWeight = 0.35f;   // what an expert a peer holds is worth to the main card, against one nothing holds
 inline constexpr float kPromoteMargin = 10.0f;   // extra usage a peer expert needs before moving to the main tier
+
+// The usage decay for a round every `every` windows that keeps `per_four`'s heat memory: a sighting weighs the
+// same at a given age in windows on any cadence, so the bars and margins below mean the same at any round rate.
+// pow(x, 1.0) is exact, so the every-four-windows cadence keeps `per_four` bit for bit.
+inline float cadence_decay(float per_four, int64_t every) {
+    return every > 0 ? static_cast<float>(std::pow(static_cast<double>(per_four), static_cast<double>(every) / 4.0))
+                     : per_four;
+}
 
 struct Swap { float gain; int32_t layer, in, out, lout; };
 
@@ -44,6 +53,9 @@ public:
                same(res_, input.res) && same(profile_, input.profile) && same(peer_, input.peer) &&
                same(protected_, input.protected_experts);
     }
+
+    // A ranking read over the snapshot's own copies: it reads what the snapshot took, not the live tables.
+    SwapRankInput input() const { return {layers_, experts_, usage_, res_, profile_, peer_, protected_}; }
 
 private:
     int64_t layers_ = -1, experts_ = -1;
