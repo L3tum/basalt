@@ -91,9 +91,9 @@ bool Engine::round_begin(int running, std::string& e) {
         // each step lands at its window count, whether or not the copies are done (the window waits for them): which
         // experts the GPU computes and which the CPU does round differently, so a swap landing when a copy happens to
         // finish would change a row's bits from run to run
-        if (ba_job) {
+        if (ba_job || ba_rank_) {
             Host::mark(-1);
-            ba_join();
+            ba_join();   // the ranking the last window dispatched is finished by then bar its few microseconds
             Host::mark(Host::kAdaptJoin);
         }
         {
@@ -190,6 +190,9 @@ bool Engine::round_begin(int running, std::string& e) {
             pipe_why_ = why;
         }
     }
+    rank_ahead_batch();   // the round this window's count starts next ranks on the worker beside the window (its
+                          // snapshot is the tables as this boundary left them; a round the worker ranks adds no
+                          // time to `round upkeep`, which still times the rounds this thread ranks itself)
     bt_up += std::chrono::duration<double, std::milli>(Clock::now() - rb0).count();
     Host::mark(-1);
     return true;

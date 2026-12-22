@@ -463,7 +463,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                           v_.plan_, (long long) v_.max_t_ * K, v_.skip_,
                           (uint32_t) (l - v_.lb_ + 1), cs);
         const int32_t* layer_res = v_.hits_.d_res != nullptr ? (v_.hits_.d_res + l * g.n_expert) : nullptr;
-        doorbell_publish_res(xm, v_.ids_, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
+        doorbell_publish_res(xm, v_.ids_, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K, (int) K,
                              v_.m_x_, v_.m_ids_, v_.m_seq_, cs);
     }
     stamp(l, 17);

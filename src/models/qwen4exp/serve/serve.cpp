@@ -64,6 +64,7 @@ int Engine::init_slots() {
     ahead_ready_ = false;
     ba_ms = 0;
     ba_job = false;
+    ba_rank_ = false;
     bt_run = bt_commit = bt_wait0 = bt_pool0 = 0;
     bt_miss0 = bt_hits0 = bt_pcie0 = 0;
     bt_windows = bt_rows = bt_tokens = 0;

@@ -126,11 +126,17 @@ void accum_weighted_rows(float* acc, const float* rows, const int32_t* tok, cons
 /// device-to-host memcpy nodes (copy-engine operations in the middle of the layer chain) and the ring kernel.
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
                       int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream);
+/// The same with the activation gated per row: `x` is `k / k_per_row` rows of `n / (k / k_per_row)` floats, and a
+/// row crosses only where an entry of its own routes to the host's tier (`d_res` is the layer's residency row, the
+/// device's mirror of the table the pool reads - the mirror uploads synchronously between windows, so inside one
+/// the two answer identically per expert). Ids always go; with no table (or a row count beyond what the kernel
+/// marks) a miss anywhere sends the whole window.
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
-                          float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream);
+                          int64_t k_per_row, float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream);
 
 /// Copy `n` int32 from mapped pinned host memory into device memory with a kernel (the QSA
-/// per-token step and positions), instead of a host-to-device memcpy node in the middle of a layer.
+/// per-token step and positions, and a doorbell window's GPU plan), instead of a host-to-device memcpy node in the
+/// middle of a layer. One thread per word over ceil(n/256) CTAs: the reads are link-latency costs and must overlap.
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream);
 /// Three such copies in one launch (sizes n0, n1, n2; a size may be 0).
 void copy_i32x3_from_mapped(int32_t* d0, const int32_t* s0, int64_t n0, int32_t* d1, const int32_t* s1, int64_t n1,

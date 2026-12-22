@@ -395,7 +395,10 @@ __global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t v
 __global__ void copy_i32_unless_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n,
                                        const uint32_t* skip, uint32_t value) {
     if (*skip == value) return;
-    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+    // one thread per word over ceil(n/256) CTAs, the elementwise copy_i32_from_mapped's shape: the words are read
+    // over the link and a single CTA's few lines in flight cannot cover it
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) dst[i] = src[i];
 }
 __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile float4* src, long long n4,
                                     const uint32_t* skip, uint32_t value) {
@@ -419,7 +422,8 @@ void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip,
 void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
                                  void* stream) {
     if (n <= 0) return;
-    copy_i32_unless_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n, skip, value);
+    copy_i32_unless_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        dst, (const volatile int32_t*) src, (int) n, skip, value);
     check("copy_i32_from_mapped_unless");
 }
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,

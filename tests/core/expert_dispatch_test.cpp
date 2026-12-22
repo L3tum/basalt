@@ -100,6 +100,62 @@ int main() {
         if (!d2.failed || d2.fail_expert == 5) return fail("one row past the tables is refused");
     }
 
-    std::puts("expert dispatch: job_of is empty after every exit, a plan without a residency table is a miss, and the tables hold the widest window");
+    // window 4: every routed expert is resident. The plan holds all entries, the pool is offered no job at all
+    // (the doorbell's activation publish has no row to send - the same gate decides both sides), and the host
+    // writes no out row.
+    {
+        ExpertDispatch d;
+        d.n_expert = kNE;
+        d.layers = 0;
+        d.src = &src;
+        std::vector<int32_t> counts(4), start(3), dst(2), tok(2), start2(2);
+        std::vector<unsigned long long> ptr(2), ptr2(2);
+        basalt::core::GpuPlanSink sink;
+        sink.counts = counts.data();
+        sink.start = start.data();
+        sink.dst = dst.data();
+        sink.tok = tok.data();
+        sink.ptr = ptr.data();
+        sink.ptr2 = ptr2.data();
+        sink.start2 = start2.data();
+        sink.staging_cap = 0;
+        sink.cap = 2;
+        d.plan = &sink;
+        std::vector<int32_t> res(2 * kNE, 3);   // the tables' two layers: everything resident
+        d.host_res = res.data();
+        const int32_t ids[2] = {3, 5};
+        std::vector<float> parts(2, 7.0f);   // one row an entry each; the host must leave both as they are
+        basalt::core::expert_pool_dispatch_multi(d, x.data(), ids, 1, 2, parts.data());
+        if (d.failed) return fail("an all-resident window fails");
+        if (counts[0] != 2 || counts[1] != 2 || counts[2] != 0) return fail("the all-resident plan's counts");
+        if (dst[0] != 0 || dst[1] != 1 || tok[0] != 0 || tok[1] != 0) return fail("the all-resident plan's entries");
+        if (d.cache_hits != 2 || d.cache_refused != 0 || d.multi_entries != 0)
+            return fail("the all-resident window's counters");
+        if (parts[0] != 7.0f || parts[1] != 7.0f) return fail("the all-resident window wrote an out row");
+        if (!job_of_clean(d)) return fail("job_of after the all-resident window");
+    }
+
+    // window 5: exactly one CPU entry beside a resident one. The miss is the only work the pool is offered - and
+    // for this fixture's source it has no blob, so the failure names exactly that expert: one row's activation,
+    // one expert, not the window.
+    {
+        ExpertDispatch d;
+        d.n_expert = kNE;
+        d.layers = 0;
+        d.src = &src;
+        std::vector<int32_t> res(2 * kNE, 3);
+        res[7] = -1;   // layer 0's one non-resident expert
+        d.host_res = res.data();
+        const int32_t ids[2] = {3, 7};   // one resident, one not
+        std::vector<float> parts(2, 0.0f);
+        basalt::core::expert_pool_dispatch_multi(d, x.data(), ids, 1, 2, parts.data());
+        if (!d.failed || d.fail_expert != 7) return fail("the one-CPU-entry window's miss");
+        if (d.cache_hits != 1 || d.cache_refused != 1) return fail("the one-CPU-entry window's counters");
+        if (!job_of_clean(d)) return fail("job_of after the one-CPU-entry window");
+    }
+
+    std::puts("expert dispatch: job_of is empty after every exit, a plan without a residency table is a miss, the "
+              "tables hold the widest window, an all-resident window reaches the pool with no job, and one CPU "
+              "entry is the only work a mixed window offers");
     return 0;
 }

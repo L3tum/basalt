@@ -6,12 +6,14 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <tuple>
 
 namespace {
 using basalt::models::qwen4exp::serve::Swap;
 using basalt::models::qwen4exp::serve::SwapRankInput;
 using basalt::models::qwen4exp::serve::SwapRanker;
 using basalt::models::qwen4exp::serve::SwapRankSnapshot;
+using basalt::models::qwen4exp::serve::cadence_decay;
 
 constexpr int kLayers = 40, kExperts = 256;   // Qwen4-35B-A3B
 
@@ -222,6 +224,87 @@ void benchmark(const std::vector<Fixture>& tables) {
                 kLayers, kExperts, (old1.first + old2.first) / 2, (fast1.first + fast2.first) / 2,
                 old1.second + old2.second, fast1.second + fast2.second);
 }
+// ---- the heat across cadences: a serve round decays the counts by the cadence_decay rate, so a sighting weighs
+// by its age in windows and the bars below decide the same however often the round runs.
+
+// One serve round of the simulation: rank, decay the counts, land the swaps in the residency table.
+void sim_round(Fixture& f, SwapRanker& ranker, float decay, std::vector<Swap>& swaps) {
+    ranker.across(f.input(), 8, 8, 16, swaps);
+    for (float& u : f.usage) u *= decay;
+    for (const Swap& s : swaps) {
+        const size_t in = (size_t) s.layer * f.experts + (size_t) s.in;
+        const size_t out = (size_t) s.layer * f.experts + (size_t) s.out;
+        f.res[in] = f.res[out];
+        f.res[out] = -1;
+    }
+}
+
+// Serve windows on one schedule: a tier full of warm experts (0..63, each sighted every 16 windows), and the
+// tail expert 100 sighted every 7 windows outside it. `dying` stops expert 63 being sighted. The round runs
+// every `every` windows and decays the counts by `decay`. Collects (window, out, in, gain) per swap.
+std::vector<std::tuple<int, int, int, float>> sim_windows(int every, float decay, int w_max, bool dying) {
+    Fixture f(1, 128);
+    for (int32_t e = 0; e < 64; ++e) {
+        f.res[e] = e;
+        f.usage[e] = 2.09f;   // the residents start at their warm peak
+    }
+    SwapRanker ranker;
+    std::vector<Swap> swaps;
+    std::vector<std::tuple<int, int, int, float>> trace;
+    for (int w = 1; w <= w_max; ++w) {
+        if (w % 16 == 0)
+            for (int32_t e = 0; e < (dying ? 63 : 64); ++e) f.usage[e] += 1.0f;
+        if (w % 7 == 0) f.usage[100] += 1.0f;
+        if (w % every) continue;
+        sim_round(f, ranker, decay, swaps);
+        for (const Swap& s : swaps) trace.emplace_back(w, s.out, s.in, s.gain);
+    }
+    return trace;
+}
+
+// The window in which the tail expert first rose into the tier, 0 when it never did.
+int rise_window(const std::vector<std::tuple<int, int, int, float>>& trace) {
+    for (const auto& t : trace)
+        if (std::get<2>(t) == 100) return std::get<0>(t);
+    return 0;
+}
+
+// True when every swap came through the main pass: its gain cleared the margin, so the fallback (a dying
+// resident plus a once-seen flash, whose gain is below 1.5 by its bars) made none.
+bool only_main(const std::vector<std::tuple<int, int, int, float>>& trace) {
+    for (const auto& t : trace)
+        if (std::get<3>(t) < 1.49f) return false;
+    return true;
+}
+
+// True when no swap of the run cleared the main pass's margin: its 1.5 bar and margin were out of reach
+// throughout, whatever the fallback moved beside them.
+bool no_main(const std::vector<std::tuple<int, int, int, float>>& trace) {
+    for (const auto& t : trace)
+        if (std::get<3>(t) >= 1.49f) return false;
+    return true;
+}
+
+// One sighting of an expert outside a warm, full tier must move nothing for 120 windows: the flash never becomes
+// a candidate, and the once pass may only take a resident that is dying of its own accord.
+bool flash_holds(int every, float decay) {
+    Fixture f(1, 128);
+    for (int32_t e = 0; e < 64; ++e) {
+        f.res[e] = e;
+        f.usage[e] = 2.09f;
+    }
+    SwapRanker ranker;
+    std::vector<Swap> swaps;
+    for (int w = 1; w <= 120; ++w) {
+        if (w % 16 == 0)
+            for (int32_t e = 0; e < 64; ++e) f.usage[e] += 1.0f;
+        if (w == 5) f.usage[100] += 1.0f;
+        if (w % every) continue;
+        sim_round(f, ranker, decay, swaps);
+        if (!swaps.empty()) return false;
+    }
+    return true;
+}
 }  // namespace
 
 int main() {
@@ -280,6 +363,36 @@ int main() {
         }
     }
     if (!snapshot_checks(bench_tables.front())) return 1;
+    // ---- the cadence-aware heat: a tail expert sighted every 7 windows rises through a full warm tier on any
+    // cadence, a flash never evicts a resident, and the every-four-windows cadence behaves bit for bit as the
+    // plain constants did.
+    const float d1 = cadence_decay(0.85f, 1);
+    const double half_life = std::log(0.5) / std::log(static_cast<double>(d1));
+    const auto rise4_old = sim_windows(4, 0.85f, 120, false);          // the old constants, the old cadence
+    const auto rise4_new = sim_windows(4, cadence_decay(0.85f, 4), 120, false);
+    const auto rise1_new = sim_windows(1, cadence_decay(0.85f, 1), 120, false);
+    const auto rise_dying = sim_windows(1, cadence_decay(0.85f, 1), 120, true);
+    const auto frozen = sim_windows(1, 0.85f, 400, false);             // the old decay on a one-window cadence
+    const int w_old = rise_window(rise4_old), w_new4 = rise_window(rise4_new), w_new1 = rise_window(rise1_new);
+    const int w_dying = rise_window(rise_dying);
+    bool heat = cadence_decay(0.85f, 4) == 0.85f && cadence_decay(0.85f, 0) == 0.85f &&
+                half_life > 17.0 && half_life < 17.2 &&
+                std::fabs(std::pow(static_cast<double>(d1), 7.0) - std::pow(0.85, 1.75)) < 1e-6 &&
+                rise4_old == rise4_new && w_old > 0 &&                 // every four windows: the same trace
+        w_new1 > 0 && w_new1 <= 75 &&                                  // the tail rises on the new cadences
+        rise1_new.size() == 1 && only_main(rise1_new) &&               // ... through the main pass
+        !frozen.empty() && no_main(frozen) &&                          // the old deadlock: the main pass stayed
+        rise_window(frozen) > 0 &&                                     // dead, a fallback rise aside
+        w_dying > 0 && rise_dying.size() == 1 && only_main(rise_dying) &&
+        std::get<1>(rise_dying[0]) == 63 &&                            // the dying one is the victim
+        flash_holds(1, cadence_decay(0.85f, 1)) && flash_holds(4, 0.85f);
+    if (!heat) {
+        std::printf("tier heat cadence: decay(1)=%.6f half-life %.2f windows; rise old4=%d new4=%d new1=%d dying=%d, "
+                    "frozen rise %d swaps %zu, rise1 swaps %zu, dying swaps %zu\n",
+                    d1, half_life, w_old, w_new4, w_new1, w_dying, rise_window(frozen), frozen.size(),
+                    rise1_new.size(), rise_dying.size());
+        return 1;
+    }
     benchmark(bench_tables);
     std::printf("tier rank: %d ordered parity comparisons passed\n", compare.comparisons);
     return 0;

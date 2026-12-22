@@ -160,7 +160,7 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                    uint32_t* tally = nullptr);
 /// wait_flag_ge that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
-/// copy_i32_from_mapped unless *skip == value.
+/// copy_i32_from_mapped unless *skip == value (one thread per word over ceil(n/256) CTAs, like the base copy).
 void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
                                  void* stream);
 /// copy_from_mapped, or zeros when *skip == value (n a multiple of 4, 16-byte aligned).

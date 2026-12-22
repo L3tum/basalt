@@ -174,7 +174,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | `adapt-every` | entry or engine | windows | 1 on a server, 4 with `gpu-mode split` (`0` = off) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. An adaptive round every N windows. [adaptive](adaptive.md) |
 | `adapt-swaps` | entry or engine | integer | 96 (`0` = off) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the main GPU. [adaptive](adaptive.md) |
 | `peer-adapt-swaps` | entry or engine | integer | `adapt-swaps` | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the peer card. |
-| `adapt-decay` | entry or engine | number | 0.85 (0.7 with `gpu-mode split`) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Factor applied to routing counts after each round. [adaptive](adaptive.md) |
+| `adapt-decay` | entry or engine | number | 0.85 (0.7 with `gpu-mode split`) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Factor applied to routing counts after each round; unset on one card, the built-in scales with `adapt-every` to keep a sighting's memory a fixed length in windows. [adaptive](adaptive.md) |
 
 ## Prompt processing
 

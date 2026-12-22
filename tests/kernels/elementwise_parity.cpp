@@ -535,6 +535,208 @@ int main(int argc, char** argv) {
         cudaFreeHost(h0); cudaFreeHost(h1); cudaFreeHost(h2);
     }
 
+    // ---- the doorbell window: `doorbell_publish_res` gates the activation per row.  The host pool reads a row of
+    // `x_f` only for a token with a non-resident entry, so the publish must cover exactly the rows with an entry
+    // whose expert is non-resident (or whose id is invalid): a layer with zero CPU entries publishes no row, one
+    // with exactly one publishes one row, and a row's publish decision and bytes do not depend on the window
+    // width around it (a narrow routing padded with resident rows must publish the same bytes as the live rows
+    // alone).  The ids cross always, the ring bumps once, and nothing else is touched (sentinels).
+    {
+        constexpr int64_t MAXROWS = 64, MAXW = 2560, MAXE = 512;
+        float* hx = nullptr;             // the mapped destination: rows x width floats + ids + seq
+        int32_t* hids = nullptr;
+        uint32_t* hseq = nullptr;
+        float* dx = nullptr;
+        int32_t* dids = nullptr;
+        int32_t* dres = nullptr;
+        check(cudaHostAlloc((void**) &hx, MAXROWS * MAXW * 4, cudaHostAllocMapped), "db x");
+        check(cudaHostAlloc((void**) &hids, MAXROWS * 10 * 4, cudaHostAllocMapped), "db ids");
+        check(cudaHostAlloc((void**) &hseq, 4, cudaHostAllocMapped), "db seq");
+        float* mx = nullptr;
+        int32_t* mids = nullptr;
+        uint32_t* mseq = nullptr;
+        check(cudaHostGetDevicePointer((void**) &mx, hx, 0), "db mx");
+        check(cudaHostGetDevicePointer((void**) &mids, hids, 0), "db mids");
+        check(cudaHostGetDevicePointer((void**) &mseq, hseq, 0), "db mseq");
+        check(cudaMalloc((void**) &dx, MAXROWS * MAXW * 4), "db dx");
+        check(cudaMalloc((void**) &dids, MAXROWS * 10 * 4), "db dids");
+        check(cudaMalloc((void**) &dres, MAXE * 4), "db dres");
+        std::mt19937 rng(20260719);
+        int wrong = 0;
+
+        // one publish: fills the device x/ids/res from `res_neg` (a quarter, one, none, all or the null table) and
+        // checks rows against the predicate "some entry is invalid or res[id] < 0", per row, plus ids and seq.
+        auto publish = [&](const char* name, int rows, int width, int kpr, int n_expert, int neg_pct, bool null_res,
+                           bool one_bad_id) {
+            std::vector<float> x((size_t) rows * width);
+            for (auto& f : x) f = (float) rng() * 1e-3f;
+            std::vector<int32_t> res(n_expert);
+            for (auto& r : res) r = ((int) (rng() % 100)) < neg_pct ? -1 : (int32_t) (rng() % 64);
+            std::vector<int32_t> ids((size_t) rows * kpr);
+            for (auto& e : ids) e = (int32_t) (rng() % n_expert);
+            if (one_bad_id) ids[(size_t) (rows / 2) * kpr] = n_expert;   // the row of an out-of-range id publishes
+            std::vector<int> pub_row(rows, 0);
+            for (int r = 0; r < rows; ++r)
+                for (int j = 0; j < kpr; ++j) {
+                    const int32_t e = ids[(size_t) r * kpr + j];
+                    if (null_res || e < 0 || e >= n_expert || res[e] < 0) { pub_row[r] = 1; break; }
+                }
+            const uint32_t seq0 = (uint32_t) rng();
+            check(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "db cx");
+            check(cudaMemcpy(dids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "db cids");
+            check(cudaMemcpy(dres, res.data(), res.size() * 4, cudaMemcpyHostToDevice), "db cres");
+            std::memset((void*) hx, 0xA5, (size_t) rows * width * 4);   // a byte pattern no published float has
+            *(volatile uint32_t*) hseq = seq0;
+            basalt::kernels::doorbell_publish_res(dx, dids, null_res ? nullptr : dres, n_expert, (int64_t) rows * width,
+                                                  (int64_t) rows * kpr, kpr, mx, mids, mseq, nullptr);
+            check(cudaDeviceSynchronize(), "db publish");
+            int rows_pub = 0;
+            for (int r = 0; r < rows; ++r) {
+                rows_pub += pub_row[r];
+                const uint8_t* got = (const uint8_t*) (hx + (size_t) r * width);
+                if (pub_row[r]) {
+                    if (std::memcmp(got, x.data() + (size_t) r * width, (size_t) width * 4) != 0) {
+                        std::printf("  doorbell %s: row %d differs from x\n", name, r);
+                        ++wrong;
+                    }
+                } else if (got[0] != 0xA5 || got[3] != 0xA5) {
+                    std::printf("  doorbell %s: row %d published but must not be\n", name, r);
+                    ++wrong;
+                }
+            }
+            for (int i = 0; i < rows * kpr; ++i)
+                if (hids[i] != ids[i]) { std::printf("  doorbell %s: id %d wrong\n", name, i); ++wrong; }
+            if (*(volatile uint32_t*) hseq != seq0 + 1u) { std::printf("  doorbell %s: seq\n", name); ++wrong; }
+            return rows_pub;
+        };
+
+        const int p0 = publish("zero-CPU layer", 8, 64, 8, 256, 0, false, false);
+        {
+            // one expert non-resident and routed by exactly one entry: exactly one row crosses
+            constexpr int rows = 8, kpr = 8, ne = 256;
+            std::vector<int32_t> ids((size_t) rows * kpr);
+            for (auto& e : ids) e = 1 + (int32_t) (rng() % (ne - 1));   // never expert 0
+            ids[(size_t) 5 * kpr + 3] = 0;                              // the one CPU entry
+            std::vector<int32_t> res(ne, 7);
+            res[0] = -1;
+            std::vector<float> x((size_t) rows * 64, 0.25f);
+            check(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "db sx");
+            check(cudaMemcpy(dids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "db sids");
+            check(cudaMemcpy(dres, res.data(), res.size() * 4, cudaMemcpyHostToDevice), "db sres");
+            std::memset((void*) hx, 0xA5, x.size() * 4);
+            *(volatile uint32_t*) hseq = 5u;
+            basalt::kernels::doorbell_publish_res(dx, dids, dres, ne, (int64_t) rows * 64, (int64_t) rows * kpr, kpr,
+                                                  mx, mids, mseq, nullptr);
+            check(cudaDeviceSynchronize(), "db single");
+            for (int r = 0; r < rows; ++r) {
+                const uint8_t* got = (const uint8_t*) (hx + (size_t) r * 64);
+                if ((r == 5) != (got[0] != 0xA5)) { std::printf("  doorbell single: row %d\n", r); ++wrong; }
+            }
+            // the same routing padded to 64 rows with resident-only rows: the same bytes, the same single row
+            std::vector<int32_t> wide_ids((size_t) 64 * kpr, 1);
+            std::memcpy(wide_ids.data() + (size_t) 5 * kpr, ids.data() + (size_t) 5 * kpr, (size_t) kpr * 4);
+            std::vector<float> wide_x((size_t) 64 * 64);
+            for (auto& f : wide_x) f = (float) rng() * 1e-3f;
+            check(cudaMemcpy(dx, wide_x.data(), wide_x.size() * 4, cudaMemcpyHostToDevice), "db wx");
+            check(cudaMemcpy(dids, wide_ids.data(), wide_ids.size() * 4, cudaMemcpyHostToDevice), "db wids");
+            std::memset((void*) hx, 0xA5, wide_x.size() * 4);
+            *(volatile uint32_t*) hseq = 9u;
+            basalt::kernels::doorbell_publish_res(dx, dids, dres, ne, 64 * 64, 64 * kpr, kpr, mx, mids, mseq, nullptr);
+            check(cudaDeviceSynchronize(), "db wide");
+            for (int r = 0; r < 64; ++r) {
+                const uint8_t* got = (const uint8_t*) (hx + (size_t) r * 64);
+                if ((r == 5) != (got[0] != 0xA5)) { std::printf("  doorbell padded: row %d\n", r); ++wrong; }
+                if (r == 5 && std::memcmp(got, wide_x.data() + (size_t) 5 * 64, 64 * 4) != 0) {
+                    std::printf("  doorbell padded: row 5 differs\n");
+                    ++wrong;
+                }
+            }
+        }
+        const int pm = publish("mixed window", 64, 256, 10, 256, 25, false, true);
+        const int pa = publish("all-miss window", 64, 256, 10, 256, 100, false, false);
+        const int pn = publish("no table", 64, 256, 10, 256, 0, true, false);
+        std::printf("  %-44s %s (%d wrong); rows out: zero %d, one 1, padded 1, mixed %d/64, all %d, no-table %d\n",
+                    "doorbell publish, row-gated", wrong ? "*** FAIL ***" : "bitwise", wrong, p0, pm, pa, pn);
+
+        // what the gate keeps off the link: one layer of a 64-row, 2560-wide batch with a single CPU row
+        {
+            const int rows = 64, width = (int) MAXW, kpr = 10, ne = 256;
+            std::vector<int32_t> ids((size_t) rows * kpr, 1), res(ne, 7);
+            res[0] = -1;
+            ids[(size_t) 9 * kpr] = 0;
+            check(cudaMemcpy(dids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "db b1ids");
+            check(cudaMemcpy(dres, res.data(), res.size() * 4, cudaMemcpyHostToDevice), "db b1res");
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0);
+            cudaEventCreate(&e1);
+            const int reps = 200;
+            float ms_1 = 0, ms_all = 0;
+            cudaEventRecord(e0, nullptr);
+            for (int r = 0; r < reps; ++r)
+                basalt::kernels::doorbell_publish_res(dx, dids, dres, ne, (int64_t) rows * width, (int64_t) rows * kpr,
+                                                      kpr, mx, mids, mseq, nullptr);
+            cudaEventRecord(e1, nullptr);
+            check(cudaEventSynchronize(e1), "db bench1");
+            cudaEventElapsedTime(&ms_1, e0, e1);
+            std::vector<int32_t> res_all(ne, -1);
+            check(cudaMemcpy(dres, res_all.data(), res_all.size() * 4, cudaMemcpyHostToDevice), "db b2res");
+            cudaEventRecord(e0, nullptr);
+            for (int r = 0; r < reps; ++r)
+                basalt::kernels::doorbell_publish_res(dx, dids, dres, ne, (int64_t) rows * width, (int64_t) rows * kpr,
+                                                      kpr, mx, mids, mseq, nullptr);
+            cudaEventRecord(e1, nullptr);
+            check(cudaEventSynchronize(e1), "db bench2");
+            cudaEventElapsedTime(&ms_all, e0, e1);
+            std::printf("  %-44s one CPU row %.1f us, whole window %.1f us (64x%d fp32)\n",
+                        "doorbell publish, 64-row layer", 1e3 * ms_1 / reps, 1e3 * ms_all / reps, width);
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+        }
+        if (wrong) ++bad;
+
+        // the plan back over the link at the widest verifier's size: every word its own thread, bitwise, and the
+        // single round trip the read costs
+        {
+            const int64_t n = 8LL * 256 * 10 + 8;   // counts + start + dst + tok + ptr + ptr2 + start2 at cap 2560
+            int32_t* hp = nullptr;
+            int32_t* dp = nullptr;
+            check(cudaHostAlloc((void**) &hp, n * 4, cudaHostAllocMapped), "plan h");
+            check(cudaMalloc((void**) &dp, n * 4), "plan d");
+            int32_t* mp = nullptr;
+            check(cudaHostGetDevicePointer((void**) &mp, hp, 0), "plan m");
+            for (int64_t i = 0; i < n; ++i) hp[i] = (int32_t) rng();
+            cudaMemset(dp, 0x5a, (size_t) n * 4);
+            cudaStream_t st = nullptr;
+            check(cudaStreamCreate(&st), "plan s");
+            basalt::kernels::copy_i32_from_mapped(dp, mp, n, st);
+            check(cudaStreamSynchronize(st), "plan c");
+            std::vector<int32_t> got((size_t) n);
+            check(cudaMemcpy(got.data(), dp, (size_t) n * 4, cudaMemcpyDeviceToHost), "plan d2h");
+            int pw = 0;
+            for (int64_t i = 0; i < n; ++i) pw += got[i] != hp[i];
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0);
+            cudaEventCreate(&e1);
+            const int reps = 200;
+            cudaEventRecord(e0, st);
+            for (int r = 0; r < reps; ++r) basalt::kernels::copy_i32_from_mapped(dp, mp, n, st);
+            cudaEventRecord(e1, st);
+            check(cudaEventSynchronize(e1), "plan b");
+            float ms = 0;
+            cudaEventElapsedTime(&ms, e0, e1);
+            std::printf("  %-44s %s (%d wrong); %.1f us per plan (%lld words)\n", "plan copy, one thread per word",
+                        pw ? "*** FAIL ***" : "bitwise", pw, 1e3 * ms / reps, (long long) n);
+            if (pw) ++bad;
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+            cudaStreamDestroy(st);
+            cudaFree(dp);
+            cudaFreeHost(hp);
+        }
+        cudaFree(dx); cudaFree(dids); cudaFree(dres);
+        cudaFreeHost(hx); cudaFreeHost(hids); cudaFreeHost(hseq);
+    }
+
     // copy_2d_to_mapped: strided destinations (mapped portable host + device memory),
     // bitwise-exact data plus sentinel checks that nothing outside the written rows was touched.
     {

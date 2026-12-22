@@ -514,11 +514,14 @@ private:
     double ba_ms{};
     JobRunner ba_thr{};   // queues the adaptive copies beside the windows
     bool ba_job{};
+    bool ba_rank_{};   ///< a ranking is on the worker, waiting for the round that joins and consumes it
     bool round_ran_{};   ///< the session hook ran a round since the last solo window: a window without slots runs no other
-    /// waits for the adaptive copies the worker is queuing: they read the round (xq) and write its results (xq_copy_ok)
+    /// waits for what the worker has queued: the copies read the round (xq) and write its results (xq_copy_ok),
+    /// a ranking writes the ahead list the next round reads; join() itself is free when the worker is idle
     void ba_join() {
-        if (ba_job) ba_thr.join();
+        ba_thr.join();
         ba_job = false;
+        ba_rank_ = false;
     }
     double bt_run{};
     double bt_commit{};
@@ -549,6 +552,10 @@ private:
     bool rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
                     std::vector<Swap>& swaps);
     void rank_ahead();
+    /// The batch's ranking of the round that follows the window, made on the adaptive worker beside the window.
+    void rank_ahead_batch();
+    /// Takes the ahead snapshot and its arguments for the round that follows; false (nothing taken) if none does.
+    bool rank_ahead_take();
     bool adapt();
     void xq_settle();
     bool xq_round();

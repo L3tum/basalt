@@ -195,20 +195,42 @@ bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, si
     return swap_ranker_.by_layer(input, promote_load, cap, saturation, swaps);
 }
 
-// When the next round_begin starts a round, its ranking is made here, while the host waits on the lone slot's
-// drafts; xq_round takes it if its arguments and the tables it read are unchanged by then.
-void Engine::rank_ahead() {
+// The next round's ranking arguments, and the snapshot of the tables it reads taken on the caller's thread.
+// False (nothing taken) when a round step, the worker, or a plain round is in flight, or no round follows at once.
+bool Engine::rank_ahead_take() {
     ahead_ready_ = false;
-    if (!batch_adapt || xq_stage != 0 || (ba_win + 1) % o.adapt_every != 0) return;
-    const SwapRankInput input = rank_input();
+    if (!batch_adapt || ba_job || ba_rank_ || xq_stage != 0 || !pending.empty() ||
+        (ba_win + 1) % o.adapt_every != 0) return false;
+    ahead_in_.take(rank_input());
     const size_t base = (size_t) o.adapt_swaps;
     ahead_across_ = xq_across;
     ahead_base_ = base;
     ahead_cap_ = xq_saturated ? base * (size_t) kSatBoost : base;
     ahead_satn_ = base * (size_t) kSatRatio;
-    ahead_in_.take(input);
-    ahead_sat_ = rank_swaps(input, ahead_across_, base, ahead_cap_, ahead_satn_, ahead_swaps_);
+    return true;
+}
+
+// When the next round_begin starts a round, its ranking is made here, while the host waits on the lone slot's
+// drafts; xq_round takes it if its arguments and the tables it read are unchanged by then.
+void Engine::rank_ahead() {
+    if (!rank_ahead_take()) return;
+    ahead_sat_ = rank_swaps(ahead_in_.input(), ahead_across_, ahead_base_, ahead_cap_, ahead_satn_, ahead_swaps_);
     ahead_ready_ = true;
+}
+
+// The batch's rank_ahead, called at the window's start: the worker ranks the snapshot beside the window, whose
+// own work keeps moving the live tables (the snapshot is taken here, on the window's thread). xq_round reads the
+// result at the next round's start, behind that round's ba_join; a window that moved a table the snapshot read
+// makes that round rank itself, as it did before. Swaps are still planned and applied on the window's thread.
+void Engine::rank_ahead_batch() {
+    if (!rank_ahead_take()) return;
+    ba_thr.run([this] {
+        ahead_sat_ = rank_swaps(ahead_in_.input(), ahead_across_, ahead_base_, ahead_cap_, ahead_satn_, ahead_swaps_);
+        ahead_ready_ = true;
+    });
+    // the round that follows joins the worker before it reads what the job wrote (ba_rank_, not ba_job: ranking
+    // lands no experts, so it gates neither the pipeline nor a loan return)
+    ba_rank_ = true;
 }
 
 bool Engine::adapt() {
@@ -660,10 +682,10 @@ int Engine::init_tiers() {
     // window's gate/up launches wait for their own layer's incoming copies (the landed words below), so the loop
     // does not, and where an expert runs depends only on the window count, as with the plain rounds.
     adapt_fast = !multi_gpu;
-    // Its rounds come every --adapt-every windows, so the counts decay less per round than the plain default
-    // (--adapt-decay when given, else 0.85): the routing counts stay large enough for the thresholds and the peer
-    // margin.
-    fast_decay = o.adapt_decay_set ? o.adapt_decay : 0.85f;
+    // Its rounds come every --adapt-every windows: the built-in decay keeps a sighting's weight a function of its
+    // age in windows, not of the round rate, so the rank's bars and the peer margin mean the same at any cadence.
+    // An explicit --adapt-decay stays the per-round rate it names.
+    fast_decay = o.adapt_decay_set ? o.adapt_decay : cadence_decay(0.85f, o.adapt_every);
 
     peer_excl = o.peer_exclusive && peer.valid() && src.complement_ready();
     // the rounds rank over all layers when at most one peer tier holds experts (not exclusively) and every layer's

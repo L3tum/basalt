@@ -403,21 +403,44 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
     }
 }
 
+// `kpr` is the entries a row routes (K), so `k / kpr` is the window's rows. A row's activation crosses PCIe only
+// where an entry of its own routes to the host's tier: the host pool reads `x_f` only for tokens with a non-resident
+// entry, and it decides that from the residency table this kernel reads too - the mirror uploads that table between
+// windows on its own stream, so inside one window the device's table and the host's answer identically per expert.
+// The ids always cross: the host plans from every entry. Without a table (or with a row count beyond what this
+// kernel marks) the gate is per window: a miss anywhere sends everything.
+enum { kDoorbellMaxRows = 1024 };   // no verifier reaches it (kVerifyMaxT rows); beyond it the whole window goes
+
 __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
-                                            const int32_t* __restrict__ d_res, int n_expert, int n, int k,
+                                            const int32_t* __restrict__ d_res, int n_expert, int n, int k, int kpr,
                                             float* x_out, int32_t* ids_out, uint32_t* seq) {
+    const int rows = (kpr > 0 && k % kpr == 0) ? k / kpr : 0;
+    const bool gate = d_res != nullptr && rows > 0 && rows <= kDoorbellMaxRows && n % rows == 0;
+    const int width = gate ? n / rows : n;
+    __shared__ uint8_t pub[kDoorbellMaxRows];
+    if (gate) {
+        for (int r = threadIdx.x; r < rows; r += blockDim.x) pub[r] = 0;
+        __syncthreads();   // no entry marks a row before the clearing wrote it
+    }
     int any_miss = 0;
     for (int i = threadIdx.x; i < k; i += blockDim.x) {
         const int32_t id = ids[i];
         ids_out[i] = id;
-        if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) any_miss = 1;
+        if (d_res == nullptr || id < 0 || id >= n_expert || d_res[id] < 0) {
+            if (gate) pub[i / kpr] = 1;
+            else any_miss = 1;
+        }
     }
-    if (__syncthreads_or(any_miss)) {
+    if (gate) {
+        __syncthreads();   // the marked rows are every thread's
+        for (int r = 0; r < rows; ++r)
+            if (pub[r])
+                for (int j = threadIdx.x; j < width; j += blockDim.x)
+                    x_out[(int64_t) r * width + j] = x[(int64_t) r * width + j];
+    } else if (__syncthreads_or(any_miss)) {
         for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
-        __threadfence_system();
-    } else if ((int) threadIdx.x < k) {
-        __threadfence_system();
     }
+    __threadfence_system();   // what this kernel wrote (ids, and the rows it sent) is visible before the ring
     __syncthreads();
     if (threadIdx.x == 0) {
         *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
@@ -432,19 +455,25 @@ void doorbell_publish(const float* x, const int32_t* ids, const float* weights, 
 }
 
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
-                          float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream) {
+                          int64_t k_per_row, float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream) {
     doorbell_publish_res_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, d_res, n_expert, (int) n, (int) k,
-                                                                        x_out, ids_out, d_seq);
+                                                                        (int) k_per_row, x_out, ids_out, d_seq);
     check_launch("doorbell_publish_res");
 }
 
+// One thread per word over ceil(n/256) CTAs, the shape `copy_i32x3_from_mapped` already uses: a read of mapped
+// memory costs the link's round trip, and one CTA's threads keep only a few cache lines in flight at a time, so
+// reading a whole verify plan (eight ints a routed entry) through one CTA is latency-bound. Per-word threads
+// overlap the reads instead; every word is independent, so the copy is the same bits.
 __global__ void copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n) {
-    for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < n) dst[i] = src[i];
 }
 
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
     if (n <= 0) return;
-    copy_i32_from_mapped_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n);
+    copy_i32_from_mapped_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        dst, (const volatile int32_t*) src, (int) n);
     check_launch("copy_i32_from_mapped");
 }
 
