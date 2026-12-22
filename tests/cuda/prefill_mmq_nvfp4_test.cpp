@@ -2,7 +2,7 @@
 // per-16-scale int8 dot, the scale tail gathered with each expert and applied in mmq::swiglu, at the real geometry
 // (gate/up 1280 x 2560, down 2560 x 640) on synthetic NVFP4 experts (sub-block scales over 13 binades, UE4M3
 // subnormals included; tails {s_gate, s_up, s_down} in 0.004..0.03), in expert_mmq.cpp's sequence (16-expert groups,
-// q8_1 of the activations, gate/up, SwiGLU, q8_1 of H, down).  Checked against three CPU references:
+// q8_1 of the activations, gate/up, SwiGLU and q8_1 of H in one pass, down).  Checked against three CPU references:
 //   - `same`: double-precision math on MMQ's own roundings (x and H rounded to int8 per 32 values the way the
 //     quantizer does).  The gate/up product (before the tail and SwiGLU) isolates the loader and the dot: only fp32
 //     accumulation order differs.  Tolerance: RMS 1e-5, worst row 1e-4.  After the down product an H value whose
@@ -12,6 +12,8 @@
 //     (the decode kernels measure 1.2e-2 on the same rounding).  Tolerance: RMS 2.5e-2.
 //   - `fp16`: the FP16 fallback this path replaces (weights times their tail rounded to fp16, activations and H in
 //     fp16, fp32 accumulation).  Tolerance: MMQ vs fp16 RMS 2e-2.
+// The one pass that writes H's q8_1 rows from GU is held to the same-rounding tolerance against the two passes it
+// replaced (their H differs only by the SwiGLU's exp and divide), so a tail read for the wrong expert cannot pass.
 // The per-expert gather and the grouped gather must give bitwise equal outputs.  An all-zero token stays exactly 0.
 // Then a microbench line: one layer at a 2048-token chunk (512 experts, top 10) - gathers plus products - in us and
 // TFLOP/s.  --no-bench.  Exit 77 without a CUDA device.
@@ -195,9 +197,10 @@ struct Bufs {
     float* scales() const { return (float*) (grp_d.as<uint8_t>() + GROUP * mmq::matrix_bytes(GGML_TYPE_NVFP4, N, FF) + TAIL); }
 };
 
-// expert_mmq.cpp's sequence for one layer; `grouped`: one gather launch per group, else one per expert
+// expert_mmq.cpp's sequence for one layer; `grouped`: one gather launch per group, else one per expert; `fused`: H's
+// q8_1 rows in one pass from GU (what the model runs), else the two passes it replaced
 void run_mmq(mmq::Context& ctx, Bufs& b, const Layer& L, const float* x_dev, const int32_t* src_dev,
-             const std::vector<const uint8_t*>& blob, bool grouped, cudaStream_t s) {
+             const std::vector<const uint8_t*>& blob, bool grouped, cudaStream_t s, bool fused = true) {
     const size_t gub = mmq::matrix_bytes(GGML_TYPE_NVFP4, 1280, N), db = mmq::matrix_bytes(GGML_TYPE_NVFP4, N, FF);
     const int64_t rows = (int64_t) L.T * K;
     const size_t n = L.order.size();
@@ -235,8 +238,19 @@ void run_mmq(mmq::Context& ctx, Bufs& b, const Layer& L, const float* x_dev, con
         gu.n = ngx; gu.xq = b.xq.p; gu.bounds = b.bounds.as<int32_t>() + j0; gu.ids = b.ident.as<int32_t>();
         gu.total_rows = rows; gu.max_rows = maxr; gu.dst = b.gu.as<float>(); gu.ld_dst = 1280;
         ctx.run(gu, s);
-        mmq::swiglu(b.gu.as<float>() + r0 * 1280, b.h.as<float>() + r0 * FF, nr, FF, false, s, b.scales(), rel, ngx);
-        mmq::quantize(b.h.as<float>() + r0 * FF, nullptr, b.hq.p, GGML_TYPE_NVFP4, FF, FF, nr, s);
+        if (fused) {   // the group's tails: 16 bytes per expert at b.scales(), the group's rows by `rel`
+            mmq::ClampedTails ct;
+            ct.blobs = (const uint8_t*) b.scales();
+            ct.stride = 16;
+            ct.bounds = rel;
+            ct.n = ngx;
+            mmq::swiglu_clamped_quantize(b.gu.as<float>() + r0 * 1280, nullptr, b.hq.p, GGML_TYPE_NVFP4, nr, FF, 0.0f,
+                                         s, &ct, /*exact_exp=*/true);
+        } else {
+            mmq::swiglu(b.gu.as<float>() + r0 * 1280, b.h.as<float>() + r0 * FF, nr, FF, false, s, b.scales(), rel,
+                        ngx);
+            mmq::quantize(b.h.as<float>() + r0 * FF, nullptr, b.hq.p, GGML_TYPE_NVFP4, FF, FF, nr, s);
+        }
         mmq::Product dn;
         dn.w = b.grp_d.p; dn.type = GGML_TYPE_NVFP4; dn.w_rows = N; dn.w_cols = FF; dn.expert_bytes = db;
         dn.n = ngx; dn.xq = b.hq.p; dn.bounds = rel; dn.ids = b.ident.as<int32_t>(); dn.total_rows = nr;
@@ -289,6 +303,12 @@ int parity(cudaStream_t s) {
     ck(cudaStreamSynchronize(s), "sync");
     const std::vector<float> y = download(b.dm, (size_t) rows * N), ygu = download(b.gu, (size_t) rows * 1280);
     const bool same_gather = std::memcmp(y.data(), y1.data(), y.size() * 4) == 0;
+    ck(cudaMemset(b.dm.p, 0xff, (size_t) rows * N * 4), "sentinel");
+    ck(cudaMemset(b.scales(), 0xff, GROUP * 16), "sentinel");
+    ck(cudaDeviceSynchronize(), "sentinel");
+    run_mmq(ctx, b, L, x_dev.as<float>(), src_dev.as<int32_t>(), blob, true, s, /*fused=*/false);
+    ck(cudaStreamSynchronize(s), "sync");
+    const std::vector<float> y_two = download(b.dm, (size_t) rows * N);
 
     // the references, an expert at a time on all cores
     std::vector<float> r_same((size_t) rows * N), r_dbl((size_t) rows * N), r_f16((size_t) rows * N),
@@ -349,7 +369,8 @@ int parity(cudaStream_t s) {
         }
     });
     const Err es = compare(y, r_same, (size_t) rows), ed = compare(y, r_dbl, (size_t) rows),
-              ef = compare(y, r_f16, (size_t) rows), fd = compare(r_f16, r_dbl, (size_t) rows);
+              ef = compare(y, r_f16, (size_t) rows), fd = compare(r_f16, r_dbl, (size_t) rows),
+              e2 = compare(y_two, y, (size_t) rows);
     double ge2 = 0, gr2 = 0, gworst = 0;
     for (int64_t p = 0; p < rows; ++p) {
         double me = 0, mr = 0;
@@ -372,10 +393,11 @@ int parity(cudaStream_t s) {
     std::printf("  MMQ vs double reference:        rms %.3e  worst row %.3e   (tol rms 2.5e-2)\n", ed.rms, ed.worst);
     std::printf("  MMQ vs FP16 fallback:           rms %.3e  worst row %.3e   (tol rms 2e-2)\n", ef.rms, ef.worst);
     std::printf("  FP16 fallback vs double:        rms %.3e  worst row %.3e\n", fd.rms, fd.worst);
+    std::printf("  one pass vs two passes:         rms %.3e  worst row %.3e   (tol 2e-4, 1e-2)\n", e2.rms, e2.worst);
     std::printf("  grouped gather == per-expert gather (bitwise): %s; zero token exactly 0: %s\n",
                 same_gather ? "yes" : "NO", zero_ok ? "yes" : "NO");
     const bool ok = grms <= 1e-5 && gworst <= 1e-4 && es.rms <= 2e-4 && es.worst <= 1e-2 && ed.rms <= 2.5e-2 &&
-                    ef.rms <= 2e-2 && same_gather && zero_ok;
+                    ef.rms <= 2e-2 && e2.rms <= 2e-4 && e2.worst <= 1e-2 && same_gather && zero_ok;
     std::printf("parity: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
