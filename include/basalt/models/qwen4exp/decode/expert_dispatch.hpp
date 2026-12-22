@@ -62,7 +62,11 @@ struct ExpertDispatch {
     float* x_q8_0_hit_scale = nullptr;
     int32_t* d_slot = nullptr;             ///< device, K entries
     int32_t* d_dst = nullptr;              ///< device, K entries
-    std::vector<int32_t> h_slot, h_dst;    ///< host staging, sized at session setup
+    /// **PINNED HOST STAGING, REUSED EVERY LAYER.**  A pageable `cudaMemcpyAsync` is staged through driver bytes
+    /// synchronously (see `session_loop` on `y_miss`).  The next overwrite runs after the next layer's ring, whose
+    /// graph is queued behind this copy on the same stream, so the copy has read these bytes before a rewrite.
+    int32_t* h_slot = nullptr;   ///< staged to `d_slot`, K entries, `cudaHostAlloc` at session setup
+    int32_t* h_dst = nullptr;    ///< staged to `d_dst`, K entries
     /// **PER ROUTER INDEX, DECIDED IN `Launch` AND CONSUMED BY THE POOL.**  The two callbacks share it
     /// so the decision is made exactly once, on this layer's ids, and neither side can re-decide it.
     std::vector<uint8_t> is_hit;

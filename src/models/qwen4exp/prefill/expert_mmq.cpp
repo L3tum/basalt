@@ -109,7 +109,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     }
     if (slot >= 0 && !group_gather && !in_place) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
     if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
-    // the group's products: gate/up, swiglu, the group's H to q8_1, down
+    // the group's products: gate/up, SwiGLU to H's q8_1 rows, down
     const size_t j0 = j - q, g = j0 / MMQ_GROUP, n = order.size();
     const int ngx = (int) (q + 1);
     const int64_t r0 = m.bounds_host[j0], nr = m.bounds_host[j + 1] - r0;
@@ -132,14 +132,31 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
         if (in_place) gu.w_ptrs = ptrs + mmq::kGatherGroupMax;
     }
     m.mmq_ctx->run(gu, m.cs);
-    const bool scaled = lay.native && lay.fmt[(size_t) l].tail != 0;
-    mmq::swiglu(m.GU + r0 * 2 * FF, m.H + r0 * FF, nr, FF, !lay.native, m.cs,
-                scaled ? grp_scales(m.grp_d) : nullptr,
-                m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1), ngx, experts.scale_form());
-    mmq::quantize(m.H + r0 * FF, nullptr, m.Hq, mmq_dt, FF, FF, nr, m.cs);
+    const mmq::SwigluForm form = experts.scale_form();   // no softcap, only the NVFP4 tail scales
+    const bool scaled = lay.native && f.tail != 0;
+    const int32_t* gbounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);   // the group's rows, relative bounds
+    // One pass from GU to H's q8_1 rows, with no FP32 H between: it takes a native pack's split gate/up rows and
+    // reads gate, up and down's scales off one tail.  Two passes stay for the engine pack's interleaved rows, an
+    // MXFP8 down (its own quantizer) and a mixed expert scaled in one role only - forms the fused kernel lacks.
+    const bool fused_hq = lay.native && mmq_dt != GGML_TYPE_MXFP8 && (!scaled || (form.scale_gu && form.scale_down));
+    if (fused_hq) {
+        mmq::ClampedTails tails;
+        if (scaled) {   // the group's {s_gate, s_up, s_down, 0}, four floats per expert at grp_scales
+            tails.blobs = reinterpret_cast<const uint8_t*>(grp_scales(m.grp_d));
+            tails.stride = 4 * sizeof(float);
+            tails.bounds = gbounds;
+            tails.n = ngx;
+        }
+        mmq::swiglu_clamped_quantize(m.GU + r0 * 2 * FF, nullptr, m.Hq, mmq_dt, nr, FF, 0.0f, m.cs,
+                                     scaled ? &tails : nullptr, /*exact_exp=*/true);
+    } else {
+        mmq::swiglu(m.GU + r0 * 2 * FF, m.H + r0 * FF, nr, FF, !lay.native, m.cs,
+                    scaled ? grp_scales(m.grp_d) : nullptr, gbounds, ngx, form);
+        mmq::quantize(m.H + r0 * FF, nullptr, m.Hq, mmq_dt, FF, FF, nr, m.cs);
+    }
     mmq::Product dn;
     dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = FF; dn.expert_bytes = mmq_db;
-    dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);
+    dn.n = ngx; dn.xq = m.Hq; dn.bounds = gbounds;
     dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = m.Dm + r0 * N;
     dn.ld_dst = N;
     if (in_place) dn.w_ptrs = ptrs + 2 * mmq::kGatherGroupMax;

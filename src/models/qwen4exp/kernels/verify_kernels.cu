@@ -172,7 +172,7 @@ void mtp_stage(const MtpStageSeg* segs, int n_segs, float* f_dst, const float* f
     a.fdst = (float4*) f_dst;
     a.fsrc = (const volatile float4*) f_src;
     a.n4 = n_f / 4;
-    const int fb = n_f > 0 ? (int) std::min<long long>((a.n4 + 255) / 256, 30) : 0;
+    const int fb = n_f > 0 ? (int) std::min<long long>((a.n4 + 255) / 256, 64) : 0;
     mtp_stage_kernel<<<n_segs + fb, 256, 0, (cudaStream_t) stream>>>(a);
     check("mtp_stage");
 }

@@ -7,7 +7,9 @@
 // where dense_tc takes that kernel for the shape, or for int8-row weights 4096 values wide, where dense_tc runs dense_sk
 // in the same order (mid_chain_out_exact); elsewhere the chain stops after the recurrence (`out` false) and the
 // projection runs as dense_tc, so a solo window and a batch window give a row the same bits.
-// One CTA per SM (a device with fewer than 170 SMs runs fewer, each taking more tiles and heads); the phases hand over through counters in global memory.  The kernel needs every CTA resident, so it
+// One CTA per SM; the pair's tile split follows the grid's size (the tuned shape on the grids whose size holds its
+// band, round-robin on the others), and the phases hand over through counters in global memory.  The kernel needs
+// every CTA resident, so it
 // must be launched with the stream drained of kernels that wait on later work (it is a programmatic dependent of the
 // first read and the second read is its dependent).  A hand-off wait that passes its bound sets the abort word and
 // falls through (wait_abort.hpp).
@@ -29,7 +31,7 @@ struct MidChainArgs {
     DecRecArgs rec;                  ///< rec.qkv / rec.z are the projections' outputs; rec.yq may alias xq
     float* bo = nullptr;             ///< the output projection's result, row t at bo + t * 2560
     int ord = 0;                     ///< launch ordinal within the graph (0 = the first: it zeroes the hand-off counters first)
-    int ctas = 0;                    ///< bench/test: a grid smaller than the device's (0: one CTA per SM, at most 170)
+    int ctas = 0;                    ///< bench/test: a grid smaller than the device's (0: one CTA per SM)
     bool pair_only = false;          ///< bench: stop after the projection pair
     bool out = true;                 ///< the output projection in the chain; false: the chain ends with rec.yq, `bo` is
                                      ///< the caller's (dense_tc after the chain)
@@ -40,7 +42,7 @@ struct MidChainArgs {
     /// The rec heads start on per-tile readiness flags of their own qkv rows instead of the grid-wide pair count (bitwise).
     bool rec_flags = false;
 };
-constexpr int kMidStampCtas = 170, kMidStampPts = 24;
+constexpr int kMidStampCtas = 256, kMidStampPts = 24;   // stamps' CTA stride: a wider grid stamps its first CTAs
 
 /// Allocate the kernel's scratch on the current device (outside a stream capture, once).
 void mid_chain_init();

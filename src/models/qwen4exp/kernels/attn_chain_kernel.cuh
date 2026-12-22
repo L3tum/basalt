@@ -1,7 +1,7 @@
 namespace mkc {
 
-// the model's widths: MID_N the hidden size, MID_HV the GDN value heads (16 key heads of 128); MID_TUNED keeps the
-// full grid's tuned tile split (built for 2560 / 48), else every grid deals the tiles round-robin
+// the model's widths: MID_N the hidden size, MID_HV the GDN value heads (16 key heads of 128); MID_TUNED builds the
+// tuned tile split (built for 2560 / 48), which a grid keeps when its size holds the split's band (mid_split_ok)
 #ifndef MID_N
 #define MID_N 2560
 #define MID_HV 48
@@ -22,7 +22,7 @@ constexpr int R_HV = MID_HV, R_HK = 16;
 constexpr int P_NIN = MID_N, P_NQ = 2 * R_HK * S + R_HV * S, P_NZ = R_HV * S, P_NTQ = P_NQ / 16, P_NT = P_NTQ + P_NZ / 16;
 constexpr int P_SLOTS = 4, OFF_PRED = 87040;   // the ring: up to 4 slots of the layer's larger tile below OFF_PRED
 // ---- rec
-constexpr int R_C = 2 * R_HK * S + R_HV * S, R_ZV = R_HV * S, R_CTA0 = 170 - R_HV;   // [0, 64 KB): the head's state tile
+constexpr int R_C = 2 * R_HK * S + R_HV * S, R_ZV = R_HV * S;   // [0, 64 KB): the head's state tile
 // ---- out
 // out: the tile [0, 16 * row stride), red after it, x staged after red where it fits below OFF_PERM
 constexpr int O_NIN = R_HV * S, O_NOUT = MID_N, O_NLW = 24;
@@ -199,15 +199,44 @@ struct PSplit {
     int first, step, n, fz, nq;   // tile k: k < nq (or nq < 0): first + k step, else fz + k - nq
     __device__ __forceinline__ int tile(int k) const { return nq >= 0 && k >= nq ? fz + k - nq : first + k * step; }
 };
-constexpr int Q3_0 = 80;   // prt -3: CTAs [Q3_0, Q3_0 + 40) take 3 qkv tiles and compute the rec heads' alpha/beta
+// The tuned persistent split of the pair's tiles over a grid of G CTAs: every CTA streams `rounds` qkv tiles, the
+// band's CTAs stream one fewer and compute the rec heads' alpha/beta between their tiles, and the rec heads take the
+// grid's last R_HV CTAs. The band is the grid's rounding remainder of the qkv deal, and starts after a whole number
+// of rounds of CTAs, as far back as it fits before the rec ones.
+struct MidSplit { int rounds, band, band_at; };
+__host__ __device__ constexpr MidSplit mid_split(int G) {
+    MidSplit s;
+    s.rounds = (P_NTQ + G - 1) / G;
+    s.band = G * s.rounds - P_NTQ;
+    const int room = G - R_HV - s.band;   // the CTAs ahead of the band, once the band sits as late as it fits
+    s.band_at = room > 0 ? room / s.rounds * s.rounds : 0;
+    return s;
+}
+// A grid holds the tuned split when the build tunes it (MID_TUNED), the band has at least one CTA and ends before
+// the rec ones, and the extra z tiles reach only CTAs ahead of the rec band (they go to the band's first ones).
+// Other grids deal the pair's tiles round-robin.
+__host__ __device__ constexpr bool mid_split_ok(int G) {
+    if (!MID_TUNED || G < R_HV + 1) return false;
+    const MidSplit s = mid_split(G);
+    const int nn = G - R_HV;   // the CTAs that are not rec ones
+    return s.band >= 1 && s.band <= nn && (P_NT - P_NTQ) % nn <= nn - s.band_at;
+}
+
+// The pair's split, as the persistent kernels' per-CTA ranges: a round-robin deal of the qkv and z tiles (prt < 0),
+// or qkv-first with an explicit CTA split (prt >= 0). p_split gives a CTA's ranges, the caller hoists its divisions
+// out of the phase loops.
 __device__ __forceinline__ PSplit p_split(int b, int G, int prt) {
-    if (prt == -3) {   // qkv on every CTA (CTAs < 40: 3 tiles, the rest 4 = 2 rounds); z on the non-rec CTAs after their qkv
-        const bool three = b >= Q3_0 && b < Q3_0 + 40;
-        const int nq = three ? 3 : 4, fq = 4 * b - (b < Q3_0 ? 0 : b < Q3_0 + 40 ? b - Q3_0 : 40);
-        if (b >= R_CTA0 && b < R_CTA0 + R_HV) return {fq, 1, nq, 0, nq};
-        const int nn = R_CTA0, nzt = P_NT - P_NTQ, pz = nzt / nn, ez = nzt % nn;   // CTAs [Q3_0, Q3_0 + ez) take one more z
-        const int xb = b < Q3_0 ? 0 : b < Q3_0 + ez ? b - Q3_0 : ez;
-        return {fq, 1, nq + pz + (b >= Q3_0 && b < Q3_0 + ez ? 1 : 0), P_NTQ + b * pz + xb, nq};
+    if (prt == -3) {   // the tuned split on a grid that holds it (mid_split_ok: rounds, band, band_at from the
+                       // grid); z on the non-rec CTAs after their qkv
+        const MidSplit sp = mid_split(G);
+        const int rec0 = G - R_HV, q3 = sp.band_at, bd = sp.band;
+        const bool less = b >= q3 && b < q3 + bd;
+        const int nq = less ? sp.rounds - 1 : sp.rounds;
+        const int fq = sp.rounds * b - (b < q3 ? 0 : b < q3 + bd ? b - q3 : bd);
+        if (b >= rec0) return {fq, 1, nq, 0, nq};
+        const int nn = rec0, nzt = P_NT - P_NTQ, pz = nzt / nn, ez = nzt % nn;   // the band's first ez CTAs take a z
+        const int xb = b < q3 ? 0 : b < q3 + ez ? b - q3 : ez;
+        return {fq, 1, nq + pz + (b >= q3 && b < q3 + ez ? 1 : 0), P_NTQ + b * pz + xb, nq};
     }
     if (prt == -4) {   // qkv on every CTA, z on the non-rec CTAs after their qkv (the extras on the CTAs with fewer qkv tiles)
         const int pq = P_NTQ / G, eq = P_NTQ % G, nq = pq + (b < eq ? 1 : 0), fq = b * pq + (b < eq ? b : eq);
@@ -216,7 +245,8 @@ __device__ __forceinline__ PSplit p_split(int b, int G, int prt) {
         return {fq, 1, nq + pz + (zb < ez ? 1 : 0), P_NTQ + zb * pz + (zb < ez ? zb : ez), nq};
     }
     if (prt == -2) {
-        if (b >= R_CTA0 && b < R_CTA0 + R_HV) return {0, 1, 0, 0, 0};
+        const int rec0 = G - R_HV;
+        if (b >= rec0) return {0, 1, 0, 0, 0};
         const int nn = G - R_HV, pq = P_NTQ / nn, eq = P_NTQ % nn, nzt = P_NT - P_NTQ, pz = nzt / nn, ez = nzt % nn;
         const int nq = pq + (b < eq ? 1 : 0);
         const int zb = (b - eq + nn) % nn;   // the z extras go to the CTAs with fewer qkv tiles first
@@ -224,7 +254,8 @@ __device__ __forceinline__ PSplit p_split(int b, int G, int prt) {
         return {b * pq + (b < eq ? b : eq), 1, nq + nz, P_NTQ + zb * pz + (zb < ez ? zb : ez), nq};
     }
     if (prt < 0) return {b, G, (b < P_NT ? (P_NT - 1 - b) / G + 1 : 0), 0, -1};
-    if (b >= R_CTA0 && b < R_CTA0 + R_HV) return {P_NT - R_HV * prt + (b - R_CTA0) * prt, 1, prt, 0, -1};
+    const int rec0 = G - R_HV;
+    if (b >= rec0 && b < G) return {P_NT - R_HV * prt + (b - rec0) * prt, 1, prt, 0, -1};
     const int nn = G - R_HV, tiles = P_NT - R_HV * prt, per = tiles / nn, ex = tiles % nn;
     return {b * per + (b < ex ? b : ex), 1, per + (b < ex ? 1 : 0), 0, -1};
 }

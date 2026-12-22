@@ -5,7 +5,9 @@
 //     activations, two cuBLAS products and the FP16 SwiGLU, as expert_mmq.cpp runs it.
 // MMQ rounds the activations and H to int8 per 32 values, so this is not a bitwise test: its error against the
 // reference has to stay within the bounds the i-quant MMQ path meets (relative RMS 2e-2 with plain activations, 3e-2
-// with outliers; worst row 0.1 / 0.15).  Part 1, per pair: 256 tokens over 64 experts, skewed routing (experts with no
+// with outliers; worst row 0.1 / 0.15).  H goes from GU to its q8_1 rows in one fused pass (as expert_mmq.cpp does
+// now); the two-pass SwiGLU it replaces runs over the same buffers, and the two agree to within a tenth of MMQ's own
+// worst-row error.  Part 1, per pair: 256 tokens over 64 experts, skewed routing (experts with no
 // rows, with one, with several tiles), an all-zero token, each blob in its own allocation; then eight tokens
 // again, each alone, and alone at another place in a batch: a row's output may differ from its row in the full batch only
 // by rounding (MMQ's stream-k split and tile width follow the launch's size, for every format; H's int8 rounding can
@@ -181,8 +183,9 @@ Routing sort_rows(const std::vector<int32_t>& ids, int E) {
     return r;
 }
 
-// MMQ, as expert_mmq.cpp runs a native layer: per group of 16 routed experts a gather, gate/up, SwiGLU (gate rows, then
-// up rows), q8_1 of H, down.  Dm [rows][N] in sorted-row order.
+// MMQ, as expert_mmq.cpp runs a native layer: per group of 16 routed experts a gather, gate/up, one-pass SwiGLU +
+// q8_1 of H (gate rows, then up rows; `fused_h` false runs the older SwiGLU to FP32 H and quantizes that), down.
+// Dm [rows][N] in sorted-row order.
 struct MmqBufs {
     Dev xq, gu, h, hq, dm, ident, bounds, grp_gu, grp_d;
     MmqBufs(const Pair& p, int64_t rows, int E)
@@ -194,7 +197,7 @@ struct MmqBufs {
 // `direct`: no gathers - the products read the blobs where they are (a fixed stride apart, every expert with rows)
 void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const Routing& r, const float* x_dev,
              const int32_t* src_dev, const std::vector<const uint8_t*>& blob, int64_t rows, cudaStream_t s,
-             bool direct = false, size_t stride = 0) {
+             bool direct = false, size_t stride = 0, bool fused_h = true) {
     const size_t gub = mmq::matrix_bytes(p.gu, 1280, N), db = mmq::matrix_bytes(p.d, N, FF);
     const int E = (int) r.cnt.size();
     std::vector<int32_t> order;
@@ -232,8 +235,13 @@ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const
         gu.n = ngx; gu.xq = b.xq.p; gu.bounds = b.bounds.as<int32_t>() + j0; gu.ids = b.ident.as<int32_t>();
         gu.total_rows = rows; gu.max_rows = maxr; gu.dst = b.gu.as<float>(); gu.ld_dst = 1280;
         ctx.run(gu, s);
-        mmq::swiglu(b.gu.as<float>() + r0 * 1280, b.h.as<float>() + r0 * FF, nr, FF, false, s);
-        mmq::quantize(b.h.as<float>() + r0 * FF, nullptr, b.hq.p, (int) p.d, FF, FF, nr, s);
+        if (fused_h) {   // GU's split rows straight to H's q8_1, no FP32 H between (expert_mmq.cpp's fast path)
+            mmq::swiglu_clamped_quantize(b.gu.as<float>() + r0 * 1280, nullptr, b.hq.p, (int) p.d, nr, FF, 0.0f, s,
+                                         nullptr, /*exact_exp=*/true);
+        } else {
+            mmq::swiglu(b.gu.as<float>() + r0 * 1280, b.h.as<float>() + r0 * FF, nr, FF, false, s);
+            mmq::quantize(b.h.as<float>() + r0 * FF, nullptr, b.hq.p, (int) p.d, FF, FF, nr, s);
+        }
         mmq::Product dn;
         dn.w = direct ? (const void*) (b0 + geo.down_off) : b.grp_d.p; dn.type = (int) p.d; dn.w_rows = N; dn.w_cols = FF;
         dn.expert_bytes = direct ? stride : db;
@@ -352,6 +360,10 @@ void run_pair(const Pair& p, bool outliers, cudaStream_t s) {
     run_mmq(p, geo, ctx, mb, r, x_dev.as<float>(), src_dev.as<int32_t>(), blob, rows, s);
     ck(cudaStreamSynchronize(s), "mmq");
     const std::vector<float> y_mmq = download(mb.dm, (size_t) rows * N);
+    // the same chain with the two-pass SwiGLU (GU to FP32 H, then H to q8_1) that one pass replaced
+    run_mmq(p, geo, ctx, mb, r, x_dev.as<float>(), src_dev.as<int32_t>(), blob, rows, s, false, 0, false);
+    ck(cudaStreamSynchronize(s), "mmq two-pass");
+    const std::vector<float> y_two = download(mb.dm, (size_t) rows * N);
 
     const bool f16 = has_f16(p);
     basalt::prefill::Gemm gemm;
@@ -400,6 +412,14 @@ void run_pair(const Pair& p, bool outliers, cudaStream_t s) {
     auto srow = [&](size_t i) { return (int64_t) r.row_of[i]; };
     const Err em = compare(y_mmq, srow, ref, pairi, (size_t) rows);
     print_err("MMQ vs reference:", em);
+    // One pass and two over the same GU rows: their H values differ only by the SwiGLU's exp and divide (IEEE in the
+    // fused kernel, fast math in the pass it replaced), so a row may move only as far as the int8 step of one H value
+    // takes it - the class of difference, and the bound, that a row run in another batch is held to below.
+    print_err("2-pass vs reference:", compare(y_two, srow, ref, pairi, (size_t) rows));
+    const Err e2p = compare(y_two, pairi, y_mmq, pairi, (size_t) rows);
+    print_err("1-pass vs 2-pass:", e2p);
+    if (e2p.worst > std::max(0.1 * em.worst, 2e-3))
+        throw std::runtime_error(std::string(p.name) + ": the fused SwiGLU moves a row beyond rounding");
     if (f16) {
         print_err("FP16 path vs reference:", compare(y_f16, srow, ref, pairi, (size_t) rows));
         print_err("MMQ vs FP16 path:", compare(y_mmq, srow, y_f16, srow, (size_t) rows));

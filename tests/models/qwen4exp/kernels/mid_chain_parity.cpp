@@ -259,7 +259,7 @@ static int a3b_parity() {
                 K::MidChainArgs as = margs(T, grid);
                 as.stamps = sd;
                 if ((T == 1 || T == TM) && (grid == 0 || grid == 16) && K::mid_chain_supported(as)) {
-                    const int G = grid ? grid : std::min(sms, K::kMidStampCtas), P = K::kMidStampPts;
+                    const int G = grid ? grid : sms, S = std::min(G, K::kMidStampCtas), P = K::kMidStampPts;
                     CK(cudaMemset(sd, 0, (size_t) K::kMidStampCtas * P * 8));
                     clear();
                     {
@@ -273,7 +273,7 @@ static int a3b_parity() {
                     int off = 0;
                     for (int c = 0; c < K::kMidStampCtas; ++c) {
                         const unsigned long long* r = &h[(size_t) c * P];
-                        if (c >= G) { for (int k = 0; k < P; ++k) off += r[k] != 0; continue; }
+                        if (c >= S) { for (int k = 0; k < P; ++k) off += r[k] != 0; continue; }   // not stamped
                         off += r[0] == 0 || r[1] == 0 || r[0] > r[1];   // entry stamped, and before the wait
                     }
                     if (off) { std::printf("  type %d grid %d T=%d: %d stamp points outside their CTA's record\n", l.ty, grid, T, off); ++bad; }
@@ -310,8 +310,9 @@ static int a3b_parity() {
                     if (e_q > 1e-3 * n_q || e_z > 1e-3 * n_z || e_o > 1e-3 * n_o) { std::printf("CPU reference: too far\n"); ++bad; }
                     ++cpu_checked;
                 }
-            std::printf("  type %d grid %d (%s): T=1..%d compared, T-prefix %zu%s\n", l.ty, grid ? grid : sms, (grid ? grid : sms) >= 2 * HV ? "qkv-first split" : "round-robin",
-                        TM, prefix, out ? ", output projection in the chain" : "");
+            std::printf("  type %d grid %d (%s): T=1..%d compared, T-prefix %zu%s\n", l.ty, grid ? grid : sms,
+                        (grid ? grid : sms) >= 2 * HV ? "qkv-first split" : "round-robin", TM, prefix,
+                        out ? ", output projection in the chain" : "");
         }
     }
     const cudaError_t e = cudaDeviceSynchronize();
@@ -502,10 +503,10 @@ int main(int argc, char** argv) {
         *(volatile int*) h_go = 0;
         *(volatile int*) h_started = 0;
         const K::MidChainArgs a0 = mid_args(w, T, true);
-        const int G = std::min(sms, 170);
+        const int G = sms;   // a grid-0 launch runs the device's grid: one CTA per SM
         const int rec_n = std::min(G, HV);
         const int exiting = a0.out ? 0 : G - rec_n;
-        const int hold_k = (sms - G) + exiting + 1;
+        const int hold_k = exiting + 1;
         if (hold_k < 1 || hold_k >= sms) {
             std::printf("mid_chain_parity --hold: cannot hold %d of %d SMs (out=%d): launch cannot stall\n",
                         hold_k, sms, a0.out ? 1 : 0);
@@ -571,8 +572,8 @@ int main(int argc, char** argv) {
                                                      {21, 21, 21}, {8, 8, 8}};
     std::vector<Layer> layers;
     for (const auto& t : triples) layers.push_back(make_layer(t[0], t[1], t[2], (t[0] == 14 && t[1] == 14 && t[2] == 14) || (t[0] == 8 && t[1] == 8 && t[2] == 8)));
-    // the device's grid with every triple; then smaller grids (the fewer-SM devices' split: tiles round-robin, several rec
-    // heads and out tiles per CTA) with a few triples
+    // the device's grid with every triple; then smaller grids with a few triples (several rec heads and out tiles per
+    // CTA; their tiles deal round-robin unless the grid's size holds the tuned band)
     for (const int gr : {0, 120, 84, 70, 48, 36, 20, 16}) for (size_t l = 0; l < layers.size(); ++l) {
         const Layer& w = layers[l];
         grid = gr;
@@ -621,8 +622,8 @@ int main(int argc, char** argv) {
     {
         const size_t sn = (size_t) S * HV * S + (size_t) C * 3;
         int32_t* d_one = upload(std::vector<int32_t>{1});
-        // the reference is today's kernels on the device's grid; a smaller grid, or a device with fewer SMs than the full-size
-        // grid's, takes the mid chain on the device's grid (a tile's bits do not depend on its CTA)
+        // the reference is today's kernels on the device's grid; a smaller grid, or a device below the tuned grids,
+        // takes the mid chain on the device's grid (a tile's bits do not depend on its CTA)
         const bool big = sms >= 160;
         for (const int gr : {0, 84, 36, 16}) for (const size_t l : {(size_t) 0, layers.size() - 2, layers.size() - 1}) {
             const Layer& w = layers[l];
@@ -783,10 +784,11 @@ int main(int argc, char** argv) {
     }
     // the phase ledger of mid_chain (cold weights, a graph of distinct layers with PDL, the stamping instances): times in us
     // from the first CTA's pass of the grid-dependency wait, medians over the layers; first / median / last over the CTAs
-    if (sms >= K::kMidStampCtas) {   // the ledger's roles are those of the full-size grid
+    // the ledger reads the device's grid by its roles: the rec CTAs are its last HV, the out CTAs its first N / 16
+    if (sms <= K::kMidStampCtas) {   // grids wider than the stamp records' stride do not stamp all their CTAs
         using K::kMidStampCtas;
         using K::kMidStampPts;
-        const int NL = 48;
+        const int NL = 48, G = sms, rec_c = std::max(G - HV, 0), out_c = std::min(N / 16, G);
         std::vector<Layer> cold;
         for (int i = 0; i < NL; ++i) cold.push_back(make_layer(14, 14, 14, false));
         unsigned long long* sd;
@@ -823,20 +825,20 @@ int main(int argc, char** argv) {
             for (int l = 0; l < NL; ++l) {
                 auto at = [&](int cta, int pt) { return (double) st[((size_t) l * kMidStampCtas + cta) * kMidStampPts + pt]; };
                 double t0 = 1e30;
-                for (int c = 0; c < 170; ++c) t0 = std::min(t0, at(c, E_WAIT));
+                for (int c = 0; c < G; ++c) t0 = std::min(t0, at(c, E_WAIT));
                 std::vector<double> pe;
                 double lp = 0, lz = 0, lr = 0, lastdone = -1; int lc = 0;
-                for (int c = 0; c < 170; ++c) {
+                for (int c = 0; c < G; ++c) {
                     pe.push_back((at(c, E_PAIR_END) - t0) / 1e3);
                     for (int gi = 0; gi < 2; ++gi) { lp = std::max(lp, at(c, E_PAIR_REL + gi)); lz = std::max(lz, at(c, E_PZ_REL + gi)); }
-                    if (c >= 122) lr = std::max(lr, at(c, E_RREC));
-                    if (c < 160 && at(c, E_ODONE) > lastdone) { lastdone = at(c, E_ODONE); lc = c; }
+                    if (c >= rec_c) lr = std::max(lr, at(c, E_RREC));
+                    if (c < out_c && at(c, E_ODONE) > lastdone) { lastdone = at(c, E_ODONE); lc = c; }
                 }
                 std::sort(pe.begin(), pe.end());
                 pe_f.push_back(pe.front()); pe_m.push_back(pe[pe.size() / 2]); pe_l.push_back(pe.back());
                 cpair.push_back((lp - t0) / 1e3); cpz.push_back((lz - t0) / 1e3); crec.push_back((lr - t0) / 1e3);
                 std::vector<double> a1, a2, a3;
-                for (int c = 122; c < 170; ++c) { a1.push_back((at(c, E_RSTATE) - at(c, E_RPAIR)) / 1e3); a2.push_back((at(c, E_RTOK) - at(c, E_RSTATE)) / 1e3); a3.push_back((at(c, E_RPZ) - at(c, E_RTOK)) / 1e3); }
+                for (int c = rec_c; c < G; ++c) { a1.push_back((at(c, E_RSTATE) - at(c, E_RPAIR)) / 1e3); a2.push_back((at(c, E_RTOK) - at(c, E_RSTATE)) / 1e3); a3.push_back((at(c, E_RPZ) - at(c, E_RTOK)) / 1e3); }
                 r1.push_back(med(a1)); r2.push_back(med(a2)); r3.push_back(med(a3));
                 qreq0.push_back((at(lc, E_REQ0) - t0) / 1e3); qreq1.push_back((at(lc, E_REQ1) - t0) / 1e3);
                 qrec.push_back((at(lc, E_OREC) - t0) / 1e3); qfull.push_back((at(lc, E_OFULL) - t0) / 1e3); qdone.push_back((at(lc, E_ODONE) - t0) / 1e3);

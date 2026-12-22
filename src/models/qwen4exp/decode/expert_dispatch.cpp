@@ -454,8 +454,8 @@ void expert_hit_run(void* user, void* stream, HitPhase phase, const int32_t* ids
         // so a row that was a hit last layer and a miss this one would still hold last layer's expert and
         // `add_inplace` would sum it in.  Finite, plausible, wrong.
         if (cudaMemsetAsync(d.hit_out, 0, (size_t) d.parts_elems * sizeof(float), cs) != cudaSuccess ||
-            cudaMemcpyAsync(d.d_slot, d.h_slot.data(), list_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
-            cudaMemcpyAsync(d.d_dst, d.h_dst.data(), list_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
+            cudaMemcpyAsync(d.d_slot, d.h_slot, list_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess ||
+            cudaMemcpyAsync(d.d_dst, d.h_dst, list_bytes, cudaMemcpyHostToDevice, cs) != cudaSuccess) {
             d.hit_fail = "the hit list could not be staged";
             d.failed = true;
             d.fail = d.hit_fail;

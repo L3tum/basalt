@@ -87,19 +87,23 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
             }
             cudaGraph_t graph = nullptr;
             const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
-            cudaStreamDestroy(cs);
             if (ce != cudaSuccess) {
                 if (graph != nullptr) cudaGraphDestroy(graph);
+                cudaStreamDestroy(cs);
                 err = "session_capture: " + std::string(what) + " layer " + std::to_string(l) + ": " +
                       cudaGetErrorString(ce) + " (a synchronous call in the layer?)";
                 return false;
             }
             if (cudaGraphInstantiate(out, graph, 0) != cudaSuccess) {
                 cudaGraphDestroy(graph);
+                cudaStreamDestroy(cs);
                 err = "session_capture: instantiate failed at layer " + std::to_string(l);
                 return false;
             }
             cudaGraphDestroy(graph);
+            // an explicit upload: the first replay does not pay the exec upload lazily on the token stream
+            cudaGraphUpload(*out, cs);
+            cudaStreamDestroy(cs);
             return true;
         };
         auto fail = [&]() {

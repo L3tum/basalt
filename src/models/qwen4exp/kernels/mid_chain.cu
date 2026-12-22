@@ -138,6 +138,7 @@ __device__ __forceinline__ void out_xfrag(XFrag (&xf)[2], const uint8_t* xsm, in
 #endif
 
 __device__ __forceinline__ void stamp_at(const MP& p, int b, int pt) {
+    if (b >= kMidStampCtas) return;   // a grid wider than the stamp records: its extra CTAs do not stamp
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     p.stamps[((size_t) p.lay * kMidStampCtas + b) * kMidStampPts + pt] = t;
@@ -176,19 +177,22 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     unsigned PH = 0;   // mbarrier parities (PB_*)
     unsigned* c = p.cnt + (size_t) p.par * NCTR;
     unsigned* flg = p.cnt + FLG0 + (size_t) p.par * NFLG;
-    // the full-size grid keeps its tuned split. On a smaller grid an instance with the qkv-first split (-4) keeps it while
-    // the grid has at least 2 x R_HV CTAs (as many other CTAs as rec ones): the rec CTAs take no z tiles, so they reach
-    // the qkv wait as soon as their own qkv rows are out. Below that, and for every other instance, a smaller grid deals
-    // the tiles round-robin. Either way the rec heads go on the last min(heads, G) CTAs (a CTA takes several heads when
-    // there are fewer) and a CTA may take several out tiles
-    const bool full = MID_TUNED && G == R_CTA0 + R_HV;
-    const bool split = G == R_CTA0 + R_HV || (MID_SPLIT == -4 && G >= 2 * R_HV);
+    // the pair's split follows from the grid: mid_split_ok(G) says whether G holds the tuned split (the equal qkv
+    // rounds per CTA and the alpha/beta band that goes with them, mid_split). On a grid that does not, an instance
+    // with the qkv-first split (-4) keeps it while the grid has at least 2 x R_HV CTAs (as many other CTAs as rec
+    // ones): the rec CTAs take no z tiles, so they reach the qkv wait as soon as their own qkv rows are out. A grid
+    // that holds neither deals the tiles round-robin. Either way the rec heads go on the last min(heads, G) CTAs (a
+    // CTA takes several heads when there are fewer) and a CTA may take several out tiles
+    const bool full = mid_split_ok(G);
+    const MidSplit sp = mid_split(G);
+    const bool split = full || (MID_SPLIT == -4 && G >= 2 * R_HV);
     const PSplit ps = full ? p_split(b, G, -3) : p_split(b, G, split ? MID_SPLIT : -1);
     const int mine = ps.n;
     const int rec_n = G < R_HV ? G : R_HV, rec0 = G - rec_n;
     const bool rec_role = b >= rec0;
     // alpha/beta producers (CTAs holding jobs), the count a rec head waits for
-    const int nab_tot = (R_HV * 2 * T + 7) / 8, nab = full ? (nab_tot < 40 ? nab_tot : 40) : (nab_tot < G ? nab_tot : G);
+    const int nab_tot = (R_HV * 2 * T + 7) / 8;
+    const int nab = full ? (nab_tot < sp.band ? nab_tot : sp.band) : (nab_tot < G ? nab_tot : G);
     const int n_heads = rec_role ? (R_HV - (b - rec0) + rec_n - 1) / rec_n : 0;
     constexpr int O_TILES = O_NOUT / 16;
     const int n_out = p.out != 0 && b < O_TILES ? (O_TILES - b + G - 1) / G : 0;
@@ -245,7 +249,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             if (mine > 0 && (lw >> 2) + 2 * j < nchunk) pair_xfrag_cg(xs[j], (lw >> 2) + 2 * j, hb, g, t, p.xq, nb32, T);
         // the rec heads' alpha/beta (job = head * 2T + 2t + beta), dealt over the CTAs of the second group
         auto ab_jobs = [&]() {
-            const int j0 = full ? (b - Q3_0) * 8 : b * 8, js = full ? 320 : G * 8;
+            const int j0 = full ? (b - sp.band_at) * 8 : b * 8, js = full ? sp.band * 8 : G * 8;
             for (int j = j0 + lw; j < R_HV * 2 * T; j += js) {
                 const int head = j / (2 * T), r = j % (2 * T);
                 const float v = ab_one_g(P.ra, head, r & 1, r >> 1, lane);
@@ -291,7 +295,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 }
             }
             barn(2 + gi, 256);
-            if (gi == 1 && (full ? (b >= Q3_0 && b < Q3_0 + 40 && k == 1) : qrel)) ab_jobs();
+            if (gi == 1 && (full ? (b >= sp.band_at && b < sp.band_at + sp.band && k == 1) : qrel)) ab_jobs();
             if (ltid == 0 && qrel) { STP(true, ST_PAIR_REL + gi); redrel(&c[C_PAIR]); }
             if (p.rflag != 0 && ltid == 0 && ps.tile(k) < P_NTQ) redrel(&flg[ps.tile(k)]);
             if (ltid == 0 && k + ns < mine && qrel) { pfence(); m_fill(p, P, ps, k + ns, sm); }   // after the release
@@ -639,7 +643,7 @@ using namespace MID_NS;
 
 struct MidDev {
     bool checked = false, ok = false;
-    int ctas = 0;              // the grid: one CTA per SM, at most kMidCtas
+    int ctas = 0;              // the grid: one CTA per SM
     unsigned* cnt = nullptr;   // [2][NCTR] hand-off counters, then the arrival ticket
     float* abv = nullptr;
     std::vector<std::array<int, 4>> ready;   // the type triples (and stamping flag) whose instances are loaded
@@ -653,8 +657,7 @@ MidDev& mid_dev() {
     return g_mid[dev];
 }
 
-constexpr int kMidCtas = R_CTA0 + R_HV;   // the grid that keeps the tuned split; a device with fewer SMs gets one CTA per SM
-constexpr int kMidMinCtas = 16;
+constexpr int kMidMinCtas = 16;   // below it the device has fewer tiles than a CTA's round; one CTA per SM above
 using MFn = void (*)(MP);
 bool type_ok(int t) { return t == 8 || t == 12 || t == 13 || t == 14 || t == 21 || t == 23; }
 // Q8_0 has its own instance: all three types Q8_0, not the stamping build; so has the int8-row form
@@ -717,7 +720,7 @@ void MID_FN(mid_chain_init)() {
         basalt::log::warn("basalt", "mid_chain: device not covered (%d SMs, %d B optin smem; need %d, %d): the unfused kernels run", sms, optin, kMidMinCtas, SMEM_MAX);
         return;
     }
-    d.ctas = sms < kMidCtas ? sms : kMidCtas;
+    d.ctas = sms;
     wait_abort_init();
     unsigned long long* const word = wait_abort_device_word();
     bool ok = cudaMalloc((void**) &d.cnt, (FLG0 + 2 * NFLG) * 4) == cudaSuccess &&

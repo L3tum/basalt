@@ -2,6 +2,9 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt_version.h"
 #include "context.hpp"
+#include "residency_mirror.hpp"
+
+#include <memory>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -74,16 +77,28 @@ int token_path(Context& context) {
         drive.d.x_q8_0_hit_scale = d_hit_q8_scale;
         drive.d.d_slot = d_hit_slot;
         drive.d.d_dst = d_hit_dst;
-        drive.d.h_slot.resize((size_t) K);
+        // PINNED host staging: a pageable `cudaMemcpyAsync` bounces through driver bytes synchronously on the
+        // token thread (see `session_loop` on `y_miss`), and these lists go up once per layer.
+        const size_t hit_pin_bytes = (size_t) K * sizeof(int32_t);
+        if (cudaHostAlloc((void**) &drive.d.h_slot, hit_pin_bytes, cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc((void**) &drive.d.h_dst, hit_pin_bytes, cudaHostAllocDefault) != cudaSuccess) {
+            basalt::log::error("basalt generate", "the hit path could not pin its host staging");
+            return 1;
+        }
         cudaEvent_t hit_done = nullptr;
         if (cudaEventCreate(&hit_done) != cudaSuccess) {
             basalt::log::error("basalt generate", "the hit path could not create its probe event");
             return 1;
         }
         drive.d.hit_done = (void*) hit_done;
-        drive.d.h_dst.resize((size_t) K);
         basalt::log::info("basalt generate", "R4 hit path ON - resident experts are computed on the GPU");
     }
+    // the pinned staging rides with the session; `cudaFreeHost` synchronises, so it is freed at the end, never on
+    // the token path
+    struct HitPinFree {
+        int32_t** p[2];
+        ~HitPinFree() { for (int32_t** q : p) if (*q != nullptr) cudaFreeHost(*q); }
+    } hit_pin_free{&drive.d.h_slot, &drive.d.h_dst};
     // ---- the routing trace.  Only meaningful with the pool running, because the ids arrive through the doorbell that
     // the pool consumes - so `--no-pool` is refused rather than silently producing an empty file that would read as
     // "the router selected nothing".
@@ -224,11 +239,12 @@ int token_path(Context& context) {
     // graph keeps it.  (A cache filled on demand still needs the per-layer host path.)
     std::vector<int32_t> host_res;
     // The residency table is read by kernels on non-blocking streams, which do not order against the legacy stream a
-    // plain pageable copy runs on, and such a copy can return before its data lands: each upload waits for its own
-    // copy on the current device's legacy stream.
-    auto res_put = [&host_res](int32_t* dst) -> cudaError_t {
-        const cudaError_t e = basalt::core::device_copy(dst, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
-        return e != cudaSuccess ? e : cudaStreamSynchronize(cudaStreamLegacy);
+    // plain pageable copy runs on, and such a copy can return before its data lands: the mirror uploads each table
+    // from pinned staging on a stream that carries nothing else, waits for its own copy, and sends only the entries
+    // that moved since its last upload to that device.
+    auto res_mirror = std::make_shared<engine_local::ResidencyMirror>();
+    auto res_put = [&host_res, res_mirror](int32_t* dst) -> cudaError_t {
+        return res_mirror->put(dst, host_res.data(), host_res.size());
     };
     int32_t* d_res = nullptr;
     int32_t* d_hit_count = nullptr;

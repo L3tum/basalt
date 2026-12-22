@@ -280,19 +280,13 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             shared_expert(nullptr, nullptr, none, nullptr, nullptr, nullptr, none, nullptr, nullptr, nullptr, none,
                           nullptr, nullptr, nullptr, bf16("mlp.shared_expert_gate.weight"), sh_scratch_, shared_ + t * N,
                           N, g.n_ff, 32, csh, mixed_ + t * N, &nsw);
-            if (sh_par) continue;
-            native_moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
-            if (!fold_write)
+        }
+        if (sh_par) join(cs);
+        // one launch for the window's rows (the combine the verify path uses); the read applies the write when folded
+        native_moe_combine_multi(parts_, w_, shared_, y_, N, K, T, cs);
+        if (!fold_write)
+            for (int t = 0; t < T; ++t)
                 gr_write(R_ + (size_t) t * HC * N, y_ + t * N, inj2_ + t * HC, gs, R_ + (size_t) t * HC * N, cs);
-        }
-        if (sh_par) {
-            join(cs);
-            for (int t = 0; t < T; ++t) {
-                native_moe_combine(parts_ + (size_t) t * K * N, w_ + t * K, shared_ + t * N, y_ + t * N, N, K, cs);
-                if (!fold_write)
-                    gr_write(R_ + (size_t) t * HC * N, y_ + t * N, inj2_ + t * HC, gs, R_ + (size_t) t * HC * N, cs);
-            }
-        }
         // pre_next_: the next chain step's hidden input from this row's final residual (what the step end hands on),
         // on the second stream beside the mixer read and the head; joined by the caller
         auto fork_next_hidden = [&] {
