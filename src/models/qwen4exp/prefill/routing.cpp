@@ -67,6 +67,16 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
 }
 
 bool Prefill::Run::Chunk::Experts::Group::group() {
+    // GPU-side grouping, the fused paths' (moe_fused.hpp): one launch over the ids fills the slot map, the source
+    // rows and the per-expert counts and offsets in device memory, and nothing syncs here: this layer's experts and
+    // the next layer's attention queue behind the launch.  The walk takes every id in id order and the products read
+    // the group's rows from the off table (compute_mmq).
+    if (dev_group) {
+        fused::group(m.ids, (int64_t) T * K, (int) K, (int) m.g->n_expert, m.grp_tab, m.slot_dev, m.src_dev, m.cs);
+        order.resize((size_t) m.g->n_expert);
+        for (int32_t e = 0; e < m.g->n_expert; ++e) order[(size_t) e] = e;
+        return true;
+    }
     // group the (token, k) pairs by expert on the host
     // (the sync below also orders this layer's writes of slot/src/bounds after the previous
     // layer's kernels that read them)

@@ -33,13 +33,17 @@ struct DraftKvFormat {
     }
 };
 
+}  // namespace
+
+namespace mtp_detail {
+
 bool mapped(size_t bytes, void** h, void** d) {
     if (cudaHostAlloc(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;
     std::memset(*h, 0, bytes);
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }
 
-}  // namespace
+}  // namespace mtp_detail
 
 int64_t MtpDrafter::state_ring(const ModelGeometry& g, int64_t max_cells, int max_t, int64_t window, int stores) {
     const bool windowed = window > 0 && window < max_cells;

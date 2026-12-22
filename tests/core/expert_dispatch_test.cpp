@@ -1,7 +1,8 @@
 // tests/core/expert_dispatch_test.cpp - the verify window dispatch's exit hygiene: the expert -> job map comes
 // back empty after every window, an early return included, and the device-planned branch tolerates a missing
-// residency table.  CPU only: a none-layout, a source whose blobs are missing, and both windows fail before
-// the pool is reached.
+// residency table.  And the read-ahead advice: a cold pair's first touch advises at once, a recently-advised
+// pair does not advise again, and a window advises at most its cap of new pairs.  CPU only: a none-layout, a
+// source whose blobs are missing, and both windows fail before the pool is reached.
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -25,6 +26,17 @@ struct MissingSource : basalt::core::ExpertSource {
         static const uint8_t held[16] = {};
         return (layer == 0 && expert == 3) ? held : nullptr;
     }
+};
+
+// Every blob missing, and every read-ahead request recorded: the cooldown's effect is the call count.
+struct AdvisingSource : basalt::core::ExpertSource {
+    const uint8_t* blob(int64_t, int64_t) override { return nullptr; }
+    void advise_cpu(int64_t, const int32_t* ids, int64_t n) const override {
+        ++calls;
+        last.assign(ids, ids + n);
+    }
+    mutable int calls = 0;
+    mutable std::vector<int32_t> last;
 };
 
 bool job_of_clean(const basalt::core::ExpertDispatch& d) {
@@ -154,8 +166,69 @@ int main() {
         if (!job_of_clean(d)) return fail("job_of after the one-CPU-entry window");
     }
 
+    // window 6: the read-ahead advice cooldown on one (layer, expert) pair.  A cold expert's first touch is
+    // advised at once; the windows inside the cooldown advise nothing; the window that lapses the cooldown
+    // advises again; the same expert on another layer is another pair and advises at once.
+    {
+        AdvisingSource adv;
+        ExpertDispatch d;
+        d.n_expert = kNE;
+        d.src = &adv;
+        const int32_t ids[1] = {5};
+        const auto run = [&](int64_t layer) {
+            d.failed = false;
+            d.fail = nullptr;
+            d.fail_layer = -1;
+            d.fail_expert = -1;
+            d.layers = layer;
+            basalt::core::expert_pool_dispatch_multi(d, x.data(), ids, 1, 1, out.data());
+            if (!d.failed || d.fail_expert != 5) return fail("the advice window's missing blob");
+            return 0;
+        };
+        if (run(0) != 0) return 1;
+        if (adv.calls != 1 || adv.last.size() != 1 || adv.last[0] != 5) return fail("a cold pair's first touch");
+        for (int w = 0; w < 3; ++w)
+            if (run(0) != 0) return 1;   // the cooldown's other windows
+        if (adv.calls != 1) return fail("a recently-advised pair was re-advised");
+        if (run(0) != 0) return 1;       // the cooldown has lapsed
+        if (adv.calls != 2) return fail("a cooled pair was not re-advised");
+        if (run(1) != 0) return 1;
+        if (adv.calls != 3 || adv.last.size() != 1 || adv.last[0] != 5) return fail("another layer's same expert");
+    }
+
+    // window 7: the per-window cap on new advice, and the rotation the cooldown makes of it.  Forty distinct
+    // cold pairs in one layer's window: the first window advises the cap's first picks, the next advises the
+    // pairs the cap left over (the first picks are cooling), and a third window has nothing new to advise.
+    {
+        AdvisingSource adv;
+        ExpertDispatch d;
+        d.n_expert = 64;
+        d.src = &adv;
+        int32_t ids[40];
+        for (int32_t i = 0; i < 40; ++i) ids[i] = i + 1;
+        const auto run = [&] {
+            d.failed = false;
+            d.fail = nullptr;
+            d.fail_layer = -1;
+            d.fail_expert = -1;
+            d.layers = 0;
+            basalt::core::expert_pool_dispatch_multi(d, x.data(), ids, 40, 1, out.data());
+            if (!d.failed) return fail("the cap window's missing blob");
+            return 0;
+        };
+        if (run() != 0) return 1;
+        if (adv.calls != 1 || adv.last.size() != 32 || adv.last.front() != 1 || adv.last.back() != 32)
+            return fail("the first window's advise count");
+        if (run() != 0) return 1;
+        if (adv.calls != 2 || adv.last.size() != 8 || adv.last.front() != 33)
+            return fail("the cap's leftovers were not advised next window");
+        if (run() != 0) return 1;
+        if (adv.calls != 2) return fail("a window with nothing new to advise enqueued one");
+    }
+
     std::puts("expert dispatch: job_of is empty after every exit, a plan without a residency table is a miss, the "
-              "tables hold the widest window, an all-resident window reaches the pool with no job, and one CPU "
-              "entry is the only work a mixed window offers");
+              "tables hold the widest window, an all-resident window reaches the pool with no job, one CPU "
+              "entry is the only work a mixed window offers, and read-ahead advice goes out once per cooldown, "
+              "capped per window");
     return 0;
 }

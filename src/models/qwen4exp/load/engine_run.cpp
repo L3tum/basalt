@@ -209,9 +209,15 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::PeerExperts::set_min_scratch((size_t) basalt::kernels::moe_hit_grouped_scratch_bytes(basalt::kernels::cpu::MAXT * 10, basalt::kernels::cpu::H, basalt::kernels::cpu::FF));
     basalt::core::PeerExperts::set_capacity(64 * 10);   // a wide window's peer entries (64 rows of 10 routed experts)
     basalt::core::set_peer_portable(o.peer_device >= 1 || split_mode);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
-    // the prompt chunk size from which every expert streams: a second card keeps its share of the shorter chunks
-    basalt::prefill::Prefill::set_stream_all_min(o.peer_device >= 1 || split_mode ? basalt::prefill::Prefill::kStreamAllMinPeer
-                                                                                  : basalt::prefill::Prefill::kStreamAllMinDefault);
+    // the prompt chunk size from which every expert streams: a second card keeps its share of the shorter chunks;
+    // a single card that lends the CPU expert pool keeps the old floor (a staged chunk overlaps the CPU share's
+    // rows with the staging DMA, and that share only exists below it); a single card without the pool streams from
+    // the chunk grid's granularity (prefill.hpp's kStreamAllMinDefault)
+    const bool cpu_tier = !(o.peer_device >= 1 || split_mode) && o.batch <= 0 && !o.no_pool;
+    basalt::prefill::Prefill::set_stream_all_min(o.peer_device >= 1 || split_mode
+                                                     ? basalt::prefill::Prefill::kStreamAllMinPeer
+                                                     : cpu_tier ? basalt::prefill::Prefill::kStreamAllMinCpuPool
+                                                                : basalt::prefill::Prefill::kStreamAllMinDefault);
     if (o.serve && o.conversation_cache_disk_mib > 0 && o.conversation_cache_dir.empty()) {
         basalt::log::error("basalt", "--conversation-cache-disk-mib needs --conversation-cache-dir");
         return 2;

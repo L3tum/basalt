@@ -623,7 +623,9 @@ private:
     void* pass_arena_ = nullptr;
     PassBufs pb_;
     int32_t* neg_ids_ = nullptr;   ///< kDraftCtxRows ids -1: the context rows filled after a slot's turn, unseen by it
-    int32_t* h_pout_ = nullptr;    ///< pinned: a pass's drafts, then their probabilities
+    int32_t* h_pout_ = nullptr;    ///< mapped: a pass's picks, then their probabilities (arrival at the pick), then
+                                   /// two words past them staging the round's publish
+    void* m_pout_ = nullptr;       ///< h_pout_'s device address, for the pass's publish kernel
     bool pass_alloc(std::string& err);
     uint64_t carve_pass_buffers(uint8_t* base, const ModelGeometry& g);
     /// The drafter state a round of draft_seq calls advances (with what it stands for on the device: the context rows'
@@ -672,14 +674,16 @@ private:
     /// i drafts on the per-step graphs when host_mode[i] (cond_off_ set) and on the chain graph otherwise
     bool slots_one_by_one(const SlotDraft* s, int n, int64_t* lim, int* tier, int* made, const uint8_t* host_mode,
                           std::string& err);
-    /// The last slot's outputs where a reader of the drafter finds them, its device's nd[n - 1] drafts (the device
-    /// copies first, nothing else unless they land), then each slot's nh[i] drafts and PLE rows (none when `shadow`).
+    /// The last slot's outputs where a reader of the drafter finds them, its device's nd[n - 1] drafts (the copies
+    /// queue on its stream: cs_busy_ makes the round's idle() wait for them), then each slot's nh[i] drafts and PLE
+    /// rows (none when `shadow`).
     bool slots_publish(const SlotDraft* s, int n, const int32_t* outs, const float* probs, const int* nd, const int* nh,
                        std::string& err, bool shadow);
     /// the pass over s[0..n): slot i's head row sees the first lim[i] context rows and tier[i]'s rows; its draft and
-    /// probability to out[i], prob[i]; its draft row's final residual to pb_.carry row orig[i]
-    bool slot_pass(const SlotDraft* s, int n, const int* orig, const int64_t* lim, const int* tier, int32_t* out,
-                   float* prob, std::string& err, int fault);
+    /// probability published to h_pout_ by the pass's last kernel; its draft row's final residual to pb_.carry row
+    /// orig[i]
+    bool slot_pass(const SlotDraft* s, int n, const int* orig, const int64_t* lim, const int* tier, std::string& err,
+                   int fault);
     bool slot_check(const SlotDraft* s, int n, std::string& err, int mode);
     void slot_check_line() const;
     /// rounds in one pass, drafts; rounds slot by slot: the layer's paths, a slot's route, a chain the passes do not

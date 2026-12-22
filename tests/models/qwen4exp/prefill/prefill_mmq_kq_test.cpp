@@ -187,12 +187,12 @@ Routing sort_rows(const std::vector<int32_t>& ids, int E) {
 // q8_1 of H (gate rows, then up rows; `fused_h` false runs the older SwiGLU to FP32 H and quantizes that), down.
 // Dm [rows][N] in sorted-row order.
 struct MmqBufs {
-    Dev xq, gu, h, hq, dm, ident, bounds, grp_gu, grp_d;
+    Dev xq, gu, h, hq, dm, ident, bounds, grp_gu, grp_d, ptrs;
     MmqBufs(const Pair& p, int64_t rows, int E)
         : xq(mmq::q8_bytes(rows, N)), gu((size_t) rows * 1280 * 4), h((size_t) rows * FF * 4),
           hq(mmq::q8_bytes(rows, FF)), dm((size_t) rows * N * 4), ident((size_t) rows * 4),
           bounds((size_t) (2 * (E + E / GROUP + 2)) * 4), grp_gu(GROUP * mmq::matrix_bytes(p.gu, 1280, N) + 4096),
-          grp_d(GROUP * mmq::matrix_bytes(p.d, N, FF) + 4096) {}
+          grp_d(GROUP * mmq::matrix_bytes(p.d, N, FF) + 4096), ptrs(3 * mmq::kGatherGroupMax * sizeof(void*) + 64) {}
 };
 // `direct`: no gathers - the products read the blobs where they are (a fixed stride apart, every expert with rows)
 void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const Routing& r, const float* x_dev,
@@ -248,6 +248,57 @@ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const
         dn.n = ngx; dn.xq = b.hq.p; dn.bounds = b.bounds.as<int32_t>() + n + 1 + g * (GROUP + 1);
         dn.ids = b.ident.as<int32_t>(); dn.total_rows = nr; dn.max_rows = maxr; dn.dst = b.dm.as<float>() + r0 * N;
         dn.ld_dst = N;
+        ctx.run(dn, s);
+    }
+}
+
+// The GPU-grouped walk of expert_mmq.cpp: the order is every expert (the routing's ids never come back), one device
+// table of per-expert row offsets (off[E + 1], as fused::group writes it), absolute planes (GU, H's q8_1 rows and
+// Dm are indexed by the layer's rows, not a group's), pointer products read through a constant slot table
+// (mmq::point_slots - the compact grid), and kernels that write exactly [off[e0], off[e0 + ngx]) (row_bounds).  The
+// grids differ from the host form's, so the outputs are not bitwise equal to run_mmq's: MMQ's stream-k splits follow
+// the launch's size, and this run is held to the same error bounds against the reference (and to one H int8 step
+// against run_mmq).
+void run_mmq_dev(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const Routing& r, const float* x_dev,
+                 const int32_t* src_dev, const std::vector<const uint8_t*>& blob, int64_t rows, cudaStream_t s,
+                 bool fused_h = true) {
+    const size_t gub = mmq::matrix_bytes(p.gu, 1280, N), db = mmq::matrix_bytes(p.d, N, FF);
+    const int E = (int) r.cnt.size();
+    ck(cudaMemcpyAsync(b.bounds.p, r.off.data(), ((size_t) E + 1) * 4, cudaMemcpyHostToDevice, s), "off");
+    mmq::point_slots(b.ptrs.as<void*>(), b.grp_gu.p, gub, mmq::matrix_bytes(p.gu, 640, N), b.grp_d.p, db, GROUP, s);
+    mmq::iota(b.ident.as<int32_t>(), rows, s);
+    mmq::quantize(x_dev, src_dev, b.xq.p, (int) p.gu, N, N, rows, s);
+    for (size_t j = 0; j < (size_t) E; ++j) {
+        const size_t q = j % GROUP;
+        const uint8_t* bl = blob[j];
+        mmq::gather_native(bl, bl + geo.up_off, gub / 2, bl + geo.down_off, db, b.grp_gu.as<uint8_t>() + q * gub,
+                           b.grp_d.as<uint8_t>() + q * db, s);
+        if (q + 1 < GROUP && j + 1 < (size_t) E) continue;
+        const size_t j0 = j - q;
+        const int ngx = (int) (q + 1);
+        const int32_t* ob = b.bounds.as<int32_t>() + j0;   // [off[e0], ..., off[e0 + ngx]]
+        ck(cudaMemsetAsync(b.grp_gu.as<uint8_t>() + (size_t) ngx * gub, 0, 4096, s), "tail");
+        ck(cudaMemsetAsync(b.grp_d.as<uint8_t>() + (size_t) ngx * db, 0, 4096, s), "tail");
+        mmq::Product gu;
+        gu.w = b.grp_gu.p; gu.type = (int) p.gu; gu.w_rows = 1280; gu.w_cols = N; gu.expert_bytes = gub;
+        gu.n = ngx; gu.xq = b.xq.p; gu.bounds = ob; gu.ids = b.ident.as<int32_t>();
+        gu.total_rows = rows; gu.max_rows = rows; gu.opt_rows = rows / E + 1; gu.dst = b.gu.as<float>(); gu.ld_dst = 1280;
+        gu.w_ptrs = b.ptrs.as<void*>();
+        ctx.run(gu, s);
+        if (fused_h) {
+            mmq::swiglu_clamped_quantize(b.gu.as<float>(), nullptr, b.hq.p, (int) p.d, rows, FF, 0.0f, s,
+                                         nullptr, /*exact_exp=*/true, ob, ngx);
+        } else {
+            mmq::swiglu(b.gu.as<float>(), b.h.as<float>(), rows, FF, false, s, nullptr, nullptr, 0, mmq::SwigluForm{}, ob, ngx);
+            mmq::quantize(b.h.as<float>(), nullptr, b.hq.p, (int) p.d, FF, FF, rows, s, ob, ngx);
+        }
+        mmq::Product dn;
+        dn.w = b.grp_d.p; dn.type = (int) p.d; dn.w_rows = N; dn.w_cols = FF; dn.expert_bytes = db;
+        dn.n = ngx; dn.xq = b.hq.p; dn.bounds = ob;
+        dn.ids = b.ident.as<int32_t>(); dn.total_rows = rows; dn.max_rows = rows; dn.opt_rows = rows / E + 1;
+        dn.dst = b.dm.as<float>();
+        dn.ld_dst = N;
+        dn.w_ptrs = b.ptrs.as<void*>() + 2 * mmq::kGatherGroupMax;
         ctx.run(dn, s);
     }
 }
@@ -412,6 +463,10 @@ void run_pair(const Pair& p, bool outliers, cudaStream_t s) {
     auto srow = [&](size_t i) { return (int64_t) r.row_of[i]; };
     const Err em = compare(y_mmq, srow, ref, pairi, (size_t) rows);
     print_err("MMQ vs reference:", em);
+    // the GPU-grouped form of the same walk, against the reference and against the host form
+    run_mmq_dev(p, geo, ctx, mb, r, x_dev.as<float>(), src_dev.as<int32_t>(), blob, rows, s);
+    ck(cudaStreamSynchronize(s), "mmq dev");
+    const std::vector<float> y_dev = download(mb.dm, (size_t) rows * N);
     // One pass and two over the same GU rows: their H values differ only by the SwiGLU's exp and divide (IEEE in the
     // fused kernel, fast math in the pass it replaced), so a row may move only as far as the int8 step of one H value
     // takes it - the class of difference, and the bound, that a row run in another batch is held to below.
@@ -427,6 +482,11 @@ void run_pair(const Pair& p, bool outliers, cudaStream_t s) {
     const double lim_rms = outliers ? 3e-2 : 2e-2, lim_worst = outliers ? 0.15 : 0.1;
     if (em.rms > lim_rms || em.worst > lim_worst)
         throw std::runtime_error(std::string(p.name) + ": MMQ's error is above the i-quant path's bounds");
+    const Err ed = compare(y_dev, srow, ref, pairi, (size_t) rows);
+    print_err("GPU-grouped MMQ vs reference:", ed);
+    print_err("GPU-grouped vs host-grouped MMQ:", compare(y_dev, pairi, y_mmq, pairi, (size_t) rows));
+    if (ed.rms > lim_rms || ed.worst > lim_worst)
+        throw std::runtime_error(std::string(p.name) + ": the GPU-grouped walk is above the i-quant path's bounds");
 
     int differ = 0;
     double worst_alone = 0;

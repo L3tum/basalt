@@ -92,6 +92,7 @@ struct Prefill::Impl {
     float* H = nullptr;
     int32_t *ids_identity = nullptr, *bounds_dev = nullptr;
     uint8_t *grp_gu = nullptr, *grp_d = nullptr;
+    uint8_t* grp_tab = nullptr;              // fused::group's device tables for the GPU-grouped MMQ walk: cnt[E], off[E+1], tile counts (and the gathered form's slot pointer table behind them, experts.hpp's grp_ptrs_dev)
     std::vector<int32_t> bounds_host;
     std::unique_ptr<mmq::Context> mmq_ctx;
     std::vector<int32_t> ids_host, slot_host, src_host, cnt, off;

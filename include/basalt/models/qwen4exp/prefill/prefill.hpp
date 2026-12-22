@@ -116,8 +116,15 @@ public:
     /// The chunk size from which every expert streams (below it only the routed experts are staged and the peer card
     /// computes the rows of its own); before init, which sizes the buffers by it.  One card: every expert is routed
     /// from a few hundred tokens on, so streaming them all costs the same as staging the routed ones and spares each
-    /// layer's host sync.  With a second card (kStreamAllMinPeer) the chunks below it keep the peer's share.
-    static constexpr int64_t kStreamAllMinDefault = 2048;
+    /// layer's host sync - the floor is the chunk grid's granularity (chunk_plan), the smallest chunk a prompt
+    /// produces that is not a tail, which is the smallest width the fused and GPU-grouped paths are built for.
+    /// Owed its measurement (ms/token at chunk_list 256,512,1024,2048,4096 per pack on the rig): the old 2048
+    /// predates the streamed path carrying NVFP4 and the GPU grouping of the MMQ walk, and below 2048 it only ever
+    /// bought the staging DMA's overlap with the CPU share - which a rig without the CPU pool never had.
+    /// The floor a rig with the CPU expert pool keeps (engine_run's): staging there overlaps the CPU share's rows
+    /// with the DMA, and a short prompt's share only exists below it.
+    static constexpr int64_t kStreamAllMinDefault = 256;
+    static constexpr int64_t kStreamAllMinCpuPool = 2048;
     static constexpr int64_t kStreamAllMinPeer = 6144;
     /// One card on a slow link raises the size with the link's time per pass (load/helpers' stream_all_min_for_gbps),
     /// at most this: the largest chunk `auto` reads when experts stream from RAM stays streamed.

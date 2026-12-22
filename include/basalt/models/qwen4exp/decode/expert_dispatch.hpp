@@ -126,6 +126,10 @@ struct ExpertDispatch {
     /// Decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off), which the driver
     /// uses to swap the most-routed missing experts into the VRAM tier between rounds.
     std::vector<float> usage;
+    /// Read-ahead advice bookkeeping for `advise_routed`: `advise_tick[layer]` counts that layer's windows and
+    /// `advise_at[layer * n_expert + expert]` is the tick of that pair's last advice (0: never).  Grown as layers
+    /// first run, reused every window: the token path allocates nothing.
+    std::vector<uint32_t> advise_tick, advise_at;
     int64_t multi_misses = 0;      ///< distinct (layer, expert) pairs the CPU computed in verify windows
     int64_t multi_entries = 0;     ///< routed (token, expert) entries the CPU served in verify windows
     /// Multi-GPU: the second GPU's tier.  Its experts are computed there instead of on the CPU (kind 2).

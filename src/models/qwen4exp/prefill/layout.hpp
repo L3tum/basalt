@@ -61,8 +61,13 @@ struct MmqPlan {
     std::vector<char> mx8;                     // per layer
 };
 
-// A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
-constexpr int64_t FP4_MIN_TOKENS = 1024;
+// Below this a chunk leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
+// The floor is the chunk grid's granularity (chunk_plan): every non-tail chunk is at least this wide, so only a
+// prompt's tail chunk stays on MMQ.  It was 1024 because the fused FP4 path was new; its quantizer is per-token
+// (one scale row per activation row, no chunk-relative block tails) and its TMA fold (fp4::tma_fits) is a geometry
+// question about N and FF, not about T, so nothing in the path is load-bearing below 1024.  Owed its measurement
+// (ms/token at chunk_list 256,512,1024 per pack on the rig) like the stream-all floor beside it.
+constexpr int64_t FP4_MIN_TOKENS = 256;
 // The peer card takes the rows of routed-only chunks up to this size, no more: past it a slower peer's share binds the
 // chunk.
 constexpr int64_t kPeerSlowRows = 2559;

@@ -213,6 +213,10 @@ void mtp_stage(const MtpStageSeg* segs, int n_segs, float* f_dst, const float* f
 bool mtp_step_end(const int32_t* ids, const int32_t* row_dev, int32_t* tok_dst, int32_t* out, int j, const float* probs,
                   float* out_p, const unsigned long long* h, int n, const int32_t* th_bits,
                   const float* hist, void* stream);
+/// A slot pass's n picks (n 1..32) to host-mapped memory in one launch: thread i writes out_p[i] = probs[i], a system
+/// fence, then out[i] = ids[i] - mtp_step_end's arrival per pick (the host spins for out[i] >= 0 and reads out_p[i]
+/// only after it), so the batch drafter's next depth queues behind the pass instead of waiting on a stream sync.
+void mtp_pass_end(const int32_t* ids, const float* probs, int n, int32_t* out, float* out_p, void* stream);
 /// Dense-attention step records for `n` cells: [cell, cell+1, (cell+1)/4, cell+1] from cells[i] (device memory).
 void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// A sliding attention window: for `n` step records (kStepCount ints each, n_kv at [1]) the selection becomes the

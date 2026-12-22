@@ -5,6 +5,7 @@
 // graph runs it (the hyper-connection reads, the K/V appends and attention into the slot's store, the shared expert).
 #include "common.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/spin_wait.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 
 namespace basalt::core {
@@ -45,7 +46,9 @@ bool MtpDrafter::pass_alloc(std::string& err) {
     const uint64_t bytes = carve_pass_buffers(nullptr, *g_);
     bool ok = cudaMalloc(&pass_arena_, bytes) == cudaSuccess;
     if (ok) carve_pass_buffers((uint8_t*) pass_arena_, *g_);
-    ok = ok && cudaHostAlloc((void**) &h_pout_, (size_t) kPassSlots * 8, cudaHostAllocDefault) == cudaSuccess &&
+    // mapped, with two staging words past the picks and their probabilities: the pass's picks arrive there (its last
+    // kernel writes them) and the round's publish stages there
+    ok = ok && mapped((size_t) kPassSlots * 8 + 64, (void**) &h_pout_, &m_pout_) &&
          cudaMemset(pass_arena_, 0, bytes) == cudaSuccess &&
          cudaMemset(neg_ids_, 0xff, (size_t) kDraftCtxRows * 4) == cudaSuccess;
     if (!ok) {   // the slots draft one by one
@@ -54,6 +57,7 @@ bool MtpDrafter::pass_alloc(std::string& err) {
         if (h_pout_) cudaFreeHost(h_pout_);
         pass_arena_ = nullptr;
         h_pout_ = nullptr;
+        m_pout_ = nullptr;
         pb_ = PassBufs{};
         neg_ids_ = nullptr;
         err = "mtp: the slot pass's buffers do not fit";
@@ -208,13 +212,31 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
     // the last slot's written range, as its own draft_rows leaves it (a lone chain's view switch clears it)
     const int64_t dirty_lo = dirty_lo_, dirty_hi = dirty_hi_;
     const Clock::time_point t0 = Clock::now();
-    int32_t* out = h_pout_;
-    float* prob = (float*) (h_pout_ + kPassSlots);
+    float* prob = (float*) (h_pout_ + kPassSlots);   // the pass's mapped picks, then their probabilities
     const int per = std::max(1, std::min(pass_slots_, kPassSlots));
     std::vector<int> orig((size_t) n);
     for (int i = 0; i < n; ++i) orig[(size_t) i] = i;
     const int64_t HCN = (int64_t) g_->hc * g_->n_embd;
     bool probe = false;
+    // the picks of a w-slot pass, arrived: the pass publishes them with its last kernel (mtp_pass_end, a pick's
+    // probability before the token arriving it), so every token seen means that kernel ran, the pass's last, and the
+    // next depth may queue.  The solo chain's spin and its stream-query fallback (draft.cpp's wait_step): only a
+    // stream failure or a lost pick can leave a token unset once the launches took
+    auto picks_arrived = [&](int w) {
+        uint32_t spins = 0;
+        for (int i = 0; i < w; ++i) {
+            SpinWait spin;
+            while (((volatile int32_t*) h_pout_)[i] < 0) {
+                spin();
+                // query oftener once the wait yields: each check is a scheduler round trip, and a stream gone idle
+                // with the pick unset is a lost pick, not a slow pass
+                if ((++spins & (spin.yielding() ? 63u : 1023u)) != 0) continue;
+                if (cudaStreamQuery(cs_) != cudaErrorNotReady) return false;
+            }
+        }
+        basalt::platform::load_fence();   // a pick arrived: its probability is read after it
+        return true;
+    };
     // passes over the slots in turn, within the buffers; their picks to depth j of outs and probs
     auto passes = [&](const SlotDraft* ps, const int* po, int m, const int64_t* pl, const int* pt, int j, int f) {
         int count = 0;
@@ -225,9 +247,12 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
                 err = "mtp: a slot's window does not fit a pass";
                 return -1;
             }
-            if (!slot_pass(ps + i0, i1 - i0, po + i0, pl + i0, pt + i0, out, prob, err, i0 == 0 ? f : 0)) return -1;
+            const int w = i1 - i0;   // the picks this pass publishes and the spin waits for
+            for (int i = 0; i < w; ++i) ((volatile int32_t*) h_pout_)[i] = -1;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (!slot_pass(ps + i0, w, po + i0, pl + i0, pt + i0, err, i0 == 0 ? f : 0)) return -1;
             if (j == 0 && i0 == 0 && !shadow) run_launch_hook();
-            if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+            if (!picks_arrived(w)) {
                 err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
                 return -1;
             }
@@ -240,8 +265,8 @@ bool MtpDrafter::slots_run(const SlotDraft* s, int n, int32_t* outs, float* prob
                 }
             }
             for (int i = i0; i < i1; ++i) {
-                outs[(size_t) po[i] * D + j] = out[i - i0];
-                probs[(size_t) po[i] * D + j] = prob[i - i0];
+                outs[(size_t) po[i] * D + j] = ((volatile int32_t*) h_pout_)[i - i0];
+                probs[(size_t) po[i] * D + j] = ((volatile float*) prob)[i - i0];
             }
             ++count;
             i0 = i1;
@@ -382,7 +407,20 @@ bool MtpDrafter::chain_on_steps(const SlotDraft& d, int i, int j, int cap, int t
         if (!capture_step(k, err)) return false;
         ((volatile int32_t*) h_out_)[k] = -1;
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (cudaGraphLaunch(step_exec_[tier_][k], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
+        if (cudaGraphLaunch(step_exec_[tier_][k], cs_) != cudaSuccess) {
+            err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        // the pick, not the stream, ends the wait: the step graph's last kernel publishes it (draft.cpp's spin and
+        // wait_step fallback), so step k + 1 can queue while k's tail drains
+        SpinWait spin;
+        uint32_t spins = 0;
+        while (((volatile int32_t*) h_out_)[k] < 0) {
+            spin();
+            if ((++spins & (spin.yielding() ? 63u : 1023u)) != 0) continue;
+            if (cudaStreamQuery(cs_) != cudaErrorNotReady) break;
+        }
+        if (((volatile int32_t*) h_out_)[k] < 0) {
             err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
@@ -440,14 +478,18 @@ bool MtpDrafter::slots_publish(const SlotDraft* s, int n, const int32_t* outs, c
     const int nz = nd[n - 1];
     const int32_t* zo = outs + (size_t) (n - 1) * D;
     const float* zp = probs + (size_t) (n - 1) * D;
-    // the device copies first: nothing is published unless they land (the last slot's last step's pick)
-    if (cudaMemcpyAsync(tok_, &zo[nz - 1], 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-        cudaMemcpyAsync(out_ids_, &zo[nz - 1], 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-        cudaMemcpyAsync(probs_, &zp[nz - 1], 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-        cudaStreamSynchronize(cs_) != cudaSuccess) {
-        err = "mtp: publishing the last slot's drafts failed";
-        return false;
-    }
+    // the last slot's pick, three device words.  Four-byte copies from the stack are synchronous driver bounces and
+    // a sync after them drains the stream, so stage the pair in the words the pass's mapped staging reserves past
+    // the picks and copy all three in one launch (mtp_stage reads its sources volatile, as the draft graphs do).
+    // The copies stay queued: the session's idle() waits on the drafter's stream before the window commits, and
+    // cs_busy_ makes any next round's entry wait for them first
+    int32_t* stage = h_pout_ + 2 * kPassSlots;
+    stage[0] = zo[nz - 1];
+    std::memcpy(&stage[1], &zp[nz - 1], 4);
+    const basalt::kernels::MtpStageSeg seg[3] = {{tok_, stage, 1}, {out_ids_, stage, 1},
+                                                 {(int32_t*) probs_, stage + 1, 1}};
+    basalt::kernels::mtp_stage(seg, 3, nullptr, nullptr, 0, cs_);
+    cs_busy_ = true;
     // per slot as its draft_rows: the drafts, then the PLE rows of its window pick, of each draft a further step
     // followed, and of its last draft when the rule keeps it (each slot's own two-token history); none for the check's
     // shadow run
@@ -570,8 +612,8 @@ void MtpDrafter::refusal_line(const SlotDraft& d) {
 }
 #endif
 
-bool MtpDrafter::slot_pass(const SlotDraft* s, int n, const int* orig, const int64_t* lim, const int* tier, int32_t* out,
-                           float* prob, std::string& err, int fault) {
+bool MtpDrafter::slot_pass(const SlotDraft* s, int n, const int* orig, const int64_t* lim, const int* tier,
+                           std::string& err, int fault) {
     using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -824,11 +866,10 @@ bool MtpDrafter::slot_pass(const SlotDraft* s, int n, const int* orig, const int
                         return false;
                     }
         }
-        if (cudaMemcpyAsync(out, pb_.out, (size_t) n * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
-            cudaMemcpyAsync(prob, pb_.prob, (size_t) n * 4, cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
-            err = "mtp: reading the slot pass's drafts failed";
-            return false;
-        }
+        // the picks to the mapped staging the host spins on: each one's probability, a fence, its token arriving it
+        // (mtp_step_end's arrival), so the next depth queues behind the pass with no stream sync
+        int32_t* picks = (int32_t*) m_pout_;
+        basalt::kernels::mtp_pass_end(pb_.out, pb_.prob, n, picks, (float*) (picks + kPassSlots), cs);
     } catch (const std::exception& e) {
         err = std::string("mtp: ") + e.what();
         return false;

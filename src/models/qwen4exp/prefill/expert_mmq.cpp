@@ -24,23 +24,29 @@ bool Prefill::Run::Chunk::Experts::Group::prepare_products() {
             mmq::quantize(m.mixed32(T, m.cs), m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
         }
         // each group's rows: absolute bounds (gate/up reads the layer's rows), relative ones (down
-        // reads the group's own quantized H)
-        const size_t n = order.size(), ng = (n + MMQ_GROUP - 1) / MMQ_GROUP;
-        m.bounds_host.resize(n + 1 + ng * (MMQ_GROUP + 1));
-        for (size_t j = 0; j < n; ++j) m.bounds_host[j] = m.off[(size_t) order[j]];
-        m.bounds_host[n] = (int32_t) rows_local;
-        for (size_t g = 0; g < ng; ++g)
-            for (size_t i = 0; i <= MMQ_GROUP; ++i)
-                m.bounds_host[n + 1 + g * (MMQ_GROUP + 1) + i] =
-                    m.bounds_host[std::min(n, g * MMQ_GROUP + i)] - m.bounds_host[g * MMQ_GROUP];
-        if (grp_mapped) {
-            int32_t* bh = m.grp_host + 3 * m.grp_tk;
-            std::memcpy(bh, m.bounds_host.data(), m.bounds_host.size() * 4);
-            copy_i32(m.bounds_dev, m.grp_dev + 3 * m.grp_tk, (int64_t) m.bounds_host.size(), m.cs);
-        } else if (cudaMemcpyAsync(m.bounds_dev, m.bounds_host.data(), m.bounds_host.size() * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
-            err = "prefill: cannot submit expert row bounds";
-            return false;
+        // reads the group's own quantized H).  The GPU-grouped walk reads its rows from the off table instead
+        // (group() in routing.cpp): nothing bounds-shaped goes to the device from here, just the gathered form's
+        // constant slot pointer table (the products read the group slots through it, one fill for the layer).
+        if (dev_group && !in_place)
+            mmq::point_slots(grp_ptrs_dev(), m.grp_gu, mmq_gub, mmq_gb, m.grp_d, mmq_db, MMQ_GROUP, m.cs);
+        if (!dev_group) {
+            const size_t n = order.size(), ng = (n + MMQ_GROUP - 1) / MMQ_GROUP;
+            m.bounds_host.resize(n + 1 + ng * (MMQ_GROUP + 1));
+            for (size_t j = 0; j < n; ++j) m.bounds_host[j] = m.off[(size_t) order[j]];
+            m.bounds_host[n] = (int32_t) rows_local;
+            for (size_t g = 0; g < ng; ++g)
+                for (size_t i = 0; i <= MMQ_GROUP; ++i)
+                    m.bounds_host[n + 1 + g * (MMQ_GROUP + 1) + i] =
+                        m.bounds_host[std::min(n, g * MMQ_GROUP + i)] - m.bounds_host[g * MMQ_GROUP];
+            if (grp_mapped) {
+                int32_t* bh = m.grp_host + 3 * m.grp_tk;
+                std::memcpy(bh, m.bounds_host.data(), m.bounds_host.size() * 4);
+                copy_i32(m.bounds_dev, m.grp_dev + 3 * m.grp_tk, (int64_t) m.bounds_host.size(), m.cs);
+            } else if (cudaMemcpyAsync(m.bounds_dev, m.bounds_host.data(), m.bounds_host.size() * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+                err = "prefill: cannot submit expert row bounds";
+                return false;
+            }
         }
         if (fp4_l) {   // the activations as FP4, once per token: the gate/up product reads a row's token
             const Fp4Ptrs fp = fp4_ptrs(m.Xq, m.Hq, m.T, m.g->n_expert);
@@ -112,29 +118,43 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     // the group's products: gate/up, SwiGLU to H's q8_1 rows, down
     const size_t j0 = j - q, g = j0 / MMQ_GROUP, n = order.size();
     const int ngx = (int) (q + 1);
-    const int64_t r0 = m.bounds_host[j0], nr = m.bounds_host[j + 1] - r0;
-    int64_t maxr = 0;
-    for (size_t i = j0; i <= j; ++i) maxr = std::max<int64_t>(maxr, m.cnt[(size_t) order[i]]);
+    // the host-grouped walk's rows come from the bounds table (r0 and nr are the group's rows, H's q8_1 rows are
+    // group-relative); the GPU-grouped walk's come from the off table: absolute planes, and its pointer products
+    // take the compact grid (a block per expert tile plus one per expert, mmq.cuh - the grid follows the layer's
+    // rows, not the worst-case expert's).  The kernels write exactly [off[e0], off[e0 + ngx]) (row_bounds); an
+    // expert with no rows simply has no tiles, and its group slot (or ring slot, in place) is never read.
+    const int32_t* abounds = dev_group ? off_dev() + j0 : m.bounds_dev + j0;
+    const int32_t* gbounds = dev_group ? abounds : m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);
+    int64_t r0 = 0, nr = 0, maxr = T * K;
+    // the tile width is picked against a full expert's rows: the grouped walk's real experts average one
+    const int64_t optr = dev_group ? (T * K + m.g->n_expert - 1) / m.g->n_expert : 0;
+    if (!dev_group) {
+        r0 = m.bounds_host[j0];
+        nr = m.bounds_host[j + 1] - r0;
+        maxr = 0;
+        for (size_t i = j0; i <= j; ++i) maxr = std::max<int64_t>(maxr, m.cnt[(size_t) order[i]]);
+    }
     if (!in_place) {   // the zeroed tail after the group's last expert (see MMQ_TAIL)
         cudaMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
         cudaMemsetAsync(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, m.cs);
     }
     mmq::Product gu;
     gu.w = m.grp_gu; gu.type = mmq_gt; gu.w_rows = 2 * FF; gu.w_cols = N; gu.expert_bytes = mmq_gub;
-    gu.n = ngx; gu.xq = m.Xq; gu.bounds = m.bounds_dev + j0; gu.ids = m.ids_identity;
-    gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = m.GU; gu.ld_dst = 2 * FF;
+    gu.n = ngx; gu.xq = m.Xq; gu.bounds = abounds; gu.ids = m.ids_identity;
+    gu.total_rows = T * K; gu.max_rows = maxr; gu.opt_rows = optr; gu.dst = m.GU; gu.ld_dst = 2 * FF;
     if (in_place) gu.w_ptrs = ptrs;
+    else if (dev_group) gu.w_ptrs = grp_ptrs_dev();
     // gate rows and up rows of two types (or, in place, not adjacent in the blob): a product each, into the two halves of GU
     if (mmq_ut != mmq_gt || (in_place && f.up_off != mmq_gb)) {
         gu.w_rows = FF;
         m.mmq_ctx->run(gu, m.cs);
         gu.w = m.grp_gu + mmq_gb; gu.type = mmq_ut; gu.dst = m.GU + FF;
         if (in_place) gu.w_ptrs = ptrs + mmq::kGatherGroupMax;
+        else if (dev_group) gu.w_ptrs = grp_ptrs_dev() + mmq::kGatherGroupMax;
     }
     m.mmq_ctx->run(gu, m.cs);
     const mmq::SwigluForm form = experts.scale_form();   // no softcap, only the NVFP4 tail scales
     const bool scaled = lay.native && f.tail != 0;
-    const int32_t* gbounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);   // the group's rows, relative bounds
     // One pass from GU to H's q8_1 rows, with no FP32 H between: it takes a native pack's split gate/up rows and
     // reads gate, up and down's scales off one tail.  Two passes stay for the engine pack's interleaved rows, an
     // MXFP8 down (its own quantizer) and a mixed expert scaled in one role only - forms the fused kernel lacks.
@@ -147,19 +167,26 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
             tails.bounds = gbounds;
             tails.n = ngx;
         }
-        mmq::swiglu_clamped_quantize(m.GU + r0 * 2 * FF, nullptr, m.Hq, mmq_dt, nr, FF, 0.0f, m.cs,
-                                     scaled ? &tails : nullptr, /*exact_exp=*/true);
+        mmq::swiglu_clamped_quantize(m.GU + (dev_group ? 0 : r0 * 2 * FF), nullptr, m.Hq, mmq_dt,
+                                     dev_group ? T * K : nr, FF, 0.0f, m.cs,
+                                     scaled ? &tails : nullptr, /*exact_exp=*/true,
+                                     dev_group ? abounds : nullptr, dev_group ? ngx : 0);
     } else {
-        mmq::swiglu(m.GU + r0 * 2 * FF, m.H + r0 * FF, nr, FF, !lay.native, m.cs,
-                    scaled ? grp_scales(m.grp_d) : nullptr, gbounds, ngx, form);
-        mmq::quantize(m.H + r0 * FF, nullptr, m.Hq, mmq_dt, FF, FF, nr, m.cs);
+        mmq::swiglu(m.GU + (dev_group ? 0 : r0 * 2 * FF), m.H + (dev_group ? 0 : r0 * FF),
+                    dev_group ? T * K : nr, FF, !lay.native, m.cs,
+                    scaled ? grp_scales(m.grp_d) : nullptr, gbounds, ngx, form,
+                    dev_group ? abounds : nullptr, dev_group ? ngx : 0);
+        mmq::quantize(m.H + (dev_group ? 0 : r0 * FF), nullptr, m.Hq, mmq_dt, FF, FF,
+                      dev_group ? T * K : nr, m.cs, dev_group ? abounds : nullptr, dev_group ? ngx : 0);
     }
     mmq::Product dn;
     dn.w = m.grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = FF; dn.expert_bytes = mmq_db;
     dn.n = ngx; dn.xq = m.Hq; dn.bounds = gbounds;
-    dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = m.Dm + r0 * N;
+    dn.ids = m.ids_identity; dn.total_rows = dev_group ? T * K : nr; dn.max_rows = maxr; dn.opt_rows = optr;
+    dn.dst = dev_group ? m.Dm : m.Dm + r0 * N;
     dn.ld_dst = N;
     if (in_place) dn.w_ptrs = ptrs + 2 * mmq::kGatherGroupMax;
+    else if (dev_group) dn.w_ptrs = grp_ptrs_dev() + 2 * mmq::kGatherGroupMax;
     m.mmq_ctx->run(dn, m.cs);
     if (in_place && gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel = gg_slots[gg_nslots - 1];

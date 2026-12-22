@@ -89,6 +89,9 @@ struct Bump {
 double ms_since(Clock::time_point t);
 /// The round and chain graphs read every hyper-connection with the one-kernel read (Flash-Next's widths).
 bool dec_draft_hcf();
+/// Mapped pinned staging: zero-filled host memory and its device address (a kernel publishes there what the host
+/// spins for; the drafter's own graphs read their inputs from there).
+bool mapped(size_t bytes, void** h, void** d);
 basalt::kernels::QsaShapes shapes_of(const ModelGeometry& g);
 bool read_file(const FileRange& r, std::vector<uint8_t>& out);
 

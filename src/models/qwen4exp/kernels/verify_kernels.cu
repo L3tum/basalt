@@ -215,6 +215,25 @@ bool mtp_step_end(const int32_t* ids, const int32_t* row_dev, int32_t* tok_dst, 
 }
 
 namespace {
+// One slot pass's picks to host-mapped memory: thread i writes pick i's probability, fences for system scope, then
+// its token (mtp_step_end's arrival, one thread a pick).  The batch drafter spins for the tokens instead of syncing.
+__global__ void mtp_pass_end_kernel(const int32_t* __restrict__ ids, const float* __restrict__ probs, int n,
+                                    int32_t* out, float* out_p) {
+    const int i = (int) threadIdx.x;
+    if (i >= n) return;
+    const int32_t tok = ids[i];
+    ((volatile float*) out_p)[i] = probs[i];
+    __threadfence_system();
+    ((volatile int32_t*) out)[i] = tok;
+}
+}  // namespace
+
+void mtp_pass_end(const int32_t* ids, const float* probs, int n, int32_t* out, float* out_p, void* stream) {
+    mtp_pass_end_kernel<<<1, (unsigned) n, 0, (cudaStream_t) stream>>>(ids, probs, n, out, out_p);
+    check("mtp_pass_end");
+}
+
+namespace {
 __global__ void window_ids_kernel(int32_t* steps, int window, int32_t* ids, long long stride) {
     const int q = blockIdx.y;
     int32_t* st = steps + q * 4;

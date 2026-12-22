@@ -1,9 +1,11 @@
 // tests/models/qwen4exp/kernels/mtp_rows_parity.cpp - the MTP draft layer's kernels that a batch draft runs over several
 // slots' rows at once give each row the bits it gets alone: native_mmvq (Q8_0, 1..8 columns, and the streamed one-column
 // read), the q8_1 quantization, both embedding gathers, the W8A8 head's subset rows, the grouped resident experts, the
-// head's greedy pick with its probability (and its fallback), and the input branches' sum over the hc streams.  The
-// chain's stop decision with the draft cap (mtp_chain_keep, read through the conditional handle its two kernels set)
-// against the host's rule and cap and against the same kernel at cap 0.
+// head's greedy pick with its probability (and its fallback), and the input branches' sum over the hc streams, with
+// the slot pass's publish of its picks to host-mapped staging at every pass width (every pick and probability the
+// source's bits, which is what the batch drafter's spin reads).  The chain's stop decision with the draft cap
+// (mtp_chain_keep, read through the conditional handle its two kernels set) against the host's rule and cap and
+// against the same kernel at cap 0.
 // Synthetic weights at Qwen4-35B-A3B's MTP widths.  Exits 77 without a CUDA device.
 #include "basalt/core/draft_cum.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -431,6 +433,44 @@ void pick_rows(int nv, int T, cudaStream_t s, std::mt19937& rng) {
     cudaFree(dl); cudaFree(dmap); cudaFree(out); cudaFree(pr);
 }
 
+// a slot pass's publish of its picks to host-mapped staging, at pass widths 1..n_max: every pick and probability the
+// source's bits, at every width the same (the transport the pass's two device-to-host copies did; the arrival order
+// is mtp_step_end's protocol, which the chain test reads, and the engine's slot pass check compares whole rounds)
+void pass_publish(int n_max, cudaStream_t s, std::mt19937& rng) {
+    std::uniform_int_distribution<int32_t> tok_d(0, 248319);
+    std::vector<int32_t> ids((size_t) n_max);
+    for (auto& v : ids) v = tok_d(rng);
+    const std::vector<float> ps = normal((size_t) n_max, rng);
+    int32_t* dids = dev<int32_t>(ids.size());
+    float* dps = dev<float>(ps.size());
+    put(dids, ids);
+    put(dps, ps);
+    void* hp = nullptr;
+    void* dp = nullptr;
+    ck(cudaHostAlloc(&hp, (size_t) n_max * 8, cudaHostAllocMapped), "mapped");
+    ck(cudaHostGetDevicePointer(&dp, hp, 0), "devptr");
+    int32_t* picks = (int32_t*) hp;
+    float* pmap = (float*) (picks + n_max);
+    bool ok = true;
+    int bad_i = 0, bad_n = 0;
+    for (int n = 1; n <= n_max && ok; ++n) {
+        for (int i = 0; i < n_max; ++i) picks[i] = -1;
+        k::mtp_pass_end(dids, dps, n, (int32_t*) dp, (float*) ((int32_t*) dp + n_max), s);
+        ck(cudaStreamSynchronize(s), "publish");
+        for (int i = 0; i < n; ++i) {
+            const bool same = picks[i] == ids[i] && std::memcmp(&pmap[i], &ps[i], 4) == 0;
+            if (!same) { ok = false; bad_i = i; bad_n = n; break; }
+        }
+    }
+    char name[160], d[64];
+    std::snprintf(name, sizeof name, "mtp_pass_end 1..%d picks to mapped staging: every pick and probability the "
+                  "source's bits, at every width the same", n_max);
+    std::snprintf(d, sizeof d, "pick %d of a %d-slot pass differs", bad_i, bad_n);
+    verdict(name, ok, ok ? "" : d);
+    ck(cudaFreeHost(hp), "free host");
+    cudaFree(dids); cudaFree(dps);
+}
+
 // The device buffers the chain-stop kernels read and write, as the drafter lays them out: th_bits is the threshold,
 // the DraftRule, then the draft cap; the step end writes its probability into the history it reads (out_p == hist).
 struct ChainBufs {
@@ -662,6 +702,8 @@ int main() {
     for (int T = 2; T <= 8; ++T) moe_rows(2048, 512, 256, 8, T, s, rng);
     pick_rows(40794, 8, s, rng);
     pick_rows(106568, 8, s, rng);
+    // the pass's publish of its picks to mapped staging, up to a full pass's slots
+    pass_publish(32, s, rng);
     // the slot pass's quantizations (embedding and hidden width, the attention output's) and the branches' sum
     quant_rows(2048, s, rng);
     quant_rows(4096, s, rng);

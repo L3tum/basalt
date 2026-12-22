@@ -241,14 +241,35 @@ struct Prefill::Run::Chunk::Experts::Group {
     // wait and a record per expert would put a GPU bubble each on the compute stream.  The same bytes into the same group slots.  A ring
     // entry the routing skipped inside an open group first gathers what the group holds so far
     // (`flush`), so no more than a group's entries are ever held back from the issuer.
-    const bool group_gather = stream_all && use_mmq && lay.native &&
-                              MMQ_GROUP <= mmq::kGatherGroupMax;
+    // GPU-side grouping on the streamed MMQ walk, like the fused paths' (moe_fused.cu): one fused::group launch
+    // fills the slot and src maps and the row offsets on the device, so the routing's ids never come back and the
+    // next layer's attention queues behind this layer's experts.  The walk then takes every id in id order, and the
+    // products are pointer products read through the off table: with a pointer table and a whole grid, mul_mat_q
+    // takes the compact grid (a block per expert tile plus one per expert, mmq.cuh) instead of one per row tile of
+    // the worst-case expert, so the launch does not grow with the layer's rows.  Where a format reads past a matrix's
+    // last row the walk gathers each group first (its slot table is filled once per layer); where it does not, the
+    // blobs are read in place and an unrouted expert's copy (skipped by the issuer) is never read at all.  The FP4
+    // and MXFP8 consumers keep the host grouping: their groups index the tails and planes by host-side offsets; the
+    // peer keeps its row split.
+    const bool dev_group = stream_all && use_mmq && !ppc && !fp4_l && !mx8_l && m.grp_tab != nullptr &&
+                           m.g->n_expert <= 1024 && fused::built();
+    int32_t* off_dev() const { return (int32_t*) m.grp_tab + m.g->n_expert; }   // fused::group's off[E+1], past cnt[E]
+    // the grouped walk's slot pointer table (gate, up, down: three kGatherGroupMax entries), past fused::group's
+    // tables (whose byte count is not 8-aligned)
+    void** grp_ptrs_dev() const {
+        return (void**) (m.grp_tab + ((fused::group_bytes((int64_t) T * K, m.g->n_expert) + 15) & ~(size_t) 15));
+    }
     // The staged and resident walk's MMQ groups read their experts in place, through a table of matrix pointers
     // (mmq::point_group), where no product reads a byte past a matrix's last row; a slot of the staging ring is given
-    // back after the group's down product.
-    const bool in_place = use_mmq && !fp4_l && !stream_all && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
+    // back after the group's down product.  The GPU-grouped walk does the same on its ring slots (an unrouted
+    // expert's slot holds another expert's bytes, and no tile reads them).
+    const bool in_place = use_mmq && !fp4_l && (!stream_all || dev_group) && lay.native &&
+                          MMQ_GROUP <= mmq::kGatherGroupMax &&
                           mmq::read_past_bytes(mmq_gt, N) == 0 && mmq::read_past_bytes(mmq_ut, N) == 0 &&
                           mmq::read_past_bytes(mmq_dt, FF) == 0;
+    // streamed, gathered into group slots (the grouped walk reads the slots through the pointer table)
+    const bool group_gather = stream_all && use_mmq && lay.native &&
+                              MMQ_GROUP <= mmq::kGatherGroupMax && !in_place;
     mmq::GatherGroup gg;
     int gg_slots[MMQ_GROUP];
     int gg_nslots = 0;   // ring slots gathered by the next flush

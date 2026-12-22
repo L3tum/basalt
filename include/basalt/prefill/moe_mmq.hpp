@@ -38,7 +38,7 @@ int64_t q8_blocks(int64_t cols);
 /// q8_1 activations for MMQ against weights of `ggml_type`: row i of the output is row ids[i] of x (or row i when
 /// ids is null); `x` has `ld` floats per row.
 void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld, int64_t rows,
-              void* stream);
+              void* stream, const int32_t* row_bounds = nullptr, int row_n = 0);
 
 /// Rows ids[0..rows) of `xq` (`src_rows` rows quantized for MMQ, `cols` values each) into `dst` as `rows` rows: the same
 /// bytes `quantize` writes when given those ids.
@@ -78,8 +78,12 @@ struct ClampedTails {
 /// Fused clamped SwiGLU + q8_1 MMQ quantization (requires `n_ff % 4 == 0`): if `up == nullptr`, `gate` is split
 /// [rows][2 * n_ff] (gate then up); otherwise `gate` and `up` are separate [rows][n_ff] matrices. Output `xq` is
 /// quantized for weights of `d_type`. Set `exact_exp = true` for IEEE `expf` (and unclamped when `limit <= 0`).
+/// `row_bounds` (a device table of `row_n` + 1 entries): the grid covers all `rows` rows but only rows in
+/// [row_bounds[0], row_bounds[row_n]) are written - the GPU-grouped walk launches one group's rows over a grid for
+/// the layer's rows, read from device-side row offsets (quantize.cuh).
 void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
-                             float limit, void* stream, const ClampedTails* tails = nullptr, bool exact_exp = false);
+                             float limit, void* stream, const ClampedTails* tails = nullptr, bool exact_exp = false,
+                             const int32_t* row_bounds = nullptr, int row_n = 0);
 
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
 /// kernels loaded, their shared memory limit raised): done at a tile's first launch, that waits for the copies queued on
@@ -127,6 +131,11 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gate_bytes,
 /// launch.  With `tail_dst`, expert q's 16-byte scale tail (at +tail_off in its blob) goes to tail_dst + 16 q.
 void point_group(const GatherGroup& g, size_t up_off, size_t down_off, const void** ptrs, void* stream,
                  size_t tail_off = 0, void* tail_dst = nullptr);
+/// The GPU-grouped walk's constant slot table (Product::w_ptrs, filled once per layer): expert q's gate matrix at
+/// gu + q gu_stride, its up matrix's at gu + q gu_stride + gu_up_off, its down matrix's at dn + q dn_stride, for
+/// q < n <= kGatherGroupMax.  The same addresses a strided product (Product::w + expert_bytes) would read.
+void point_slots(void** ptrs, const void* gu, size_t gu_stride, size_t gu_up_off, const void* dn, size_t dn_stride,
+                 int n, void* stream);
 /// A the engine-pack Q2_0 expert blob (codes and fp16 scales in separate planes, gate/up rows interleaved) into GGUF
 /// Q2_0 blocks: gate/up [1280, 2560] at `gu_dst` (rows stay interleaved), down [2560, 640] at `d_dst`.  Same values.
 void gather_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream);
@@ -148,7 +157,8 @@ struct SwigluForm {
     bool scale_gu = true, scale_down = true;
 };
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream,
-            const float* tail = nullptr, const int32_t* bounds = nullptr, int n = 0, const SwigluForm& form = {});
+            const float* tail = nullptr, const int32_t* bounds = nullptr, int n = 0, const SwigluForm& form = {},
+            const int32_t* row_bounds = nullptr, int row_n = 0);
 
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);

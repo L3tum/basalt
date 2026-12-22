@@ -39,18 +39,38 @@ namespace basalt::core {
 
 // ================================ THE ADAPTER ================================
 
-// Read-ahead for what the CPU tier may read from the file: every routed id that no GPU holds.
+// A (layer, expert) pair advised within this many of that layer's windows is not advised again: a pair whose
+// pages are not in the cache after an advice was asked for stays out of it whether or not it is asked again,
+// so re-advising it every window repeats syscalls that changed nothing.  It goes out again once the cooldown
+// lapses.  `advise_routed` runs once per layer per window, so a layer's own advice count is its window number.
+static constexpr uint32_t kAdviseCooldown = 4;
+// New pairs one layer advises in one window.  A pair the cap leaves over rides a later window: while the
+// window's first picks are cooling, the cap's room is theirs.
+static constexpr int64_t kAdviseMaxPerWindow = 32;
+
+// Read-ahead for what the CPU tier may read from the file: every routed id that no GPU holds and was not
+// advised within the last `kAdviseCooldown` windows of this layer (a pair's first sight advises at once),
+// `kAdviseMaxPerWindow` pairs a window at most.  The layer's window count and each pair's last-advised tick
+// are the dispatch's `advise_tick`/`advise_at`.
 static void advise_routed(ExpertDispatch& d, const int32_t* ids, int64_t n) {
-    int32_t want[128];
+    const size_t base = (size_t) d.layers * (size_t) d.n_expert;
+    if (d.advise_tick.size() <= (size_t) d.layers) d.advise_tick.resize((size_t) d.layers + 1, 0);
+    if (d.advise_at.size() < base + (size_t) d.n_expert) d.advise_at.resize(base + (size_t) d.n_expert, 0);
+    const uint32_t tick = ++d.advise_tick[(size_t) d.layers];
+    int32_t want[kAdviseMaxPerWindow];
     int64_t m = 0;
-    for (int64_t i = 0; i < n && m < 128; ++i) {
+    for (int64_t i = 0; i < n && m < kAdviseMaxPerWindow; ++i) {
         const int32_t e = ids[i];
         if (e < 0 || e >= d.n_expert) continue;
-        if (d.host_res != nullptr && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) continue;
+        if (d.host_res != nullptr && d.host_res[base + (size_t) e] >= 0) continue;
         if (d.peer != nullptr && d.peer->has(d.layers, e)) continue;
+        const uint32_t prev = d.advise_at[base + (size_t) e];   // 0: never advised
+        if (prev != 0 && tick - prev < kAdviseCooldown) continue;
         bool seen = false;
         for (int64_t j = 0; j < m && !seen; ++j) seen = want[j] == e;
-        if (!seen) want[m++] = e;
+        if (seen) continue;
+        want[m++] = e;
+        d.advise_at[base + (size_t) e] = tick;
     }
     if (m > 0) d.src->advise_cpu(d.layers, want, m);
 }
