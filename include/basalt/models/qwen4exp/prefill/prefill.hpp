@@ -172,7 +172,10 @@ public:
     /// One card: every expert is routed from a few hundred tokens on, so streaming them all costs the same as staging
     /// the routed ones and spares each layer's host sync.  With a second card (kStreamAllMinPeer) the chunks below it
     /// keep the peer's share.
-    static constexpr int64_t kStreamAllMinDefault = 2048;
+    /// A rig with the CPU expert pool keeps a higher floor (kStreamAllMinCpuPool): staging there overlaps the CPU
+    /// share's rows with the DMA, and a short prompt's share only exists below it.
+    static constexpr int64_t kStreamAllMinDefault = 256;
+    static constexpr int64_t kStreamAllMinCpuPool = 2048;
     static constexpr int64_t kStreamAllMinPeer = 6144;
     /// One card on a slow link raises the size with the link's time per pass (load/helpers' stream_all_min_for_gbps),
     /// at most this: the largest chunk `auto` reads when experts stream from RAM stays streamed.

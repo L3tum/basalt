@@ -32,7 +32,8 @@ static __global__ void swiglu_clamped_quantize_exact_mmq_q8_1(
         const float * __restrict__ gate, const float * __restrict__ up, void * __restrict__ vy,
         const int64_t ne00, const int64_t ne0, const int ne1, const float limit,
         const uint8_t * const * __restrict__ tail_ptrs, const uint8_t * __restrict__ tail_blobs,
-        const size_t tail_stride, const size_t tail_off, const int32_t * __restrict__ tail_bounds, const int tail_n) {
+        const size_t tail_stride, const size_t tail_off, const int32_t * __restrict__ tail_bounds, const int tail_n,
+        const int32_t * __restrict__ row_bounds, const int row_n) {
 
     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int vals_per_sum   = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
@@ -41,6 +42,8 @@ static __global__ void swiglu_clamped_quantize_exact_mmq_q8_1(
     if (i0 >= ne0) return;
 
     const int64_t r = blockIdx.x;
+    // the GPU-grouped walk's worst-case grid: rows outside the group's range write nothing (quantize.cuh)
+    if (row_bounds != nullptr && (r < (int64_t) row_bounds[0] || r >= (int64_t) row_bounds[row_n])) return;
     float sg = 1.0f, su = 1.0f, sd = 1.0f;
     if constexpr (kTails) {
         int q = 0;
@@ -136,7 +139,8 @@ void swiglu_clamped_quantize_exact_mmq_q8_1_cuda(
         const float * gate, const float * up, void * vy, const ggml_type type_x,
         const int64_t ne00, const int64_t ne0, const int64_t rows, const float limit,
         const uint8_t * const * tail_ptrs, const uint8_t * tail_blobs, const size_t tail_stride, const size_t tail_off,
-        const int32_t * tail_bounds, const int tail_n, cudaStream_t stream) {
+        const int32_t * tail_bounds, const int tail_n, cudaStream_t stream,
+        const int32_t * row_bounds, int row_n) {
     if (rows <= 0 || ne00 <= 0) return;
     GGML_ASSERT(ne00 % 4 == 0);
     GGML_ASSERT(ne0 % QK8_1_MMQ == 0);
@@ -149,10 +153,11 @@ void swiglu_clamped_quantize_exact_mmq_q8_1_cuda(
         constexpr mmq_q8_1_ds_layout L = decltype(layout_tag)::value;
         if (has_tails) {
             swiglu_clamped_quantize_exact_mmq_q8_1<L, true><<<num_blocks, block_size, 0, stream>>>(
-                gate, up, vy, ne00, ne0, (int) rows, limit, tail_ptrs, tail_blobs, tail_stride, tail_off, tail_bounds, tail_n);
+                gate, up, vy, ne00, ne0, (int) rows, limit, tail_ptrs, tail_blobs, tail_stride, tail_off, tail_bounds, tail_n,
+                row_bounds, row_n);
         } else {
             swiglu_clamped_quantize_exact_mmq_q8_1<L, false><<<num_blocks, block_size, 0, stream>>>(
-                gate, up, vy, ne00, ne0, (int) rows, limit, nullptr, nullptr, 0, 0, nullptr, 0);
+                gate, up, vy, ne00, ne0, (int) rows, limit, nullptr, nullptr, 0, 0, nullptr, 0, row_bounds, row_n);
         }
     };
     switch (mmq_get_q8_1_ds_layout(type_x)) {
