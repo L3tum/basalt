@@ -51,7 +51,9 @@ int model(Context& context) {
     }
     basalt::core::LoadPlan reads;
     std::vector<std::function<bool(std::string&)>> after;
-    basalt::core::Loader loader;
+    // the pack's bytes land as independent file ranges, so the pass reads on as many workers as the machine has,
+    // up to the loader's cap
+    basalt::core::Loader loader(basalt::core::Loader::auto_threads());
     {   // its copy streams on the cards whose weights are read before their caches are sized (the main card, a layer
         // split's stages), before anything is sized there; a tier card's come with its experts, after its slots are sized
         std::vector<int> devices;

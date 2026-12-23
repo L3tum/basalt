@@ -466,6 +466,15 @@ struct Loader::Impl {
 
 Loader::Loader(int threads) : impl_(new Impl(threads)) {}
 
+int Loader::auto_threads(int cores) {
+    if (cores <= 0) return kDefaultThreads;   // the OS names no processor count
+    return std::min(cores, kMaxAutoThreads);
+}
+
+int Loader::auto_threads() {
+    return auto_threads((int) std::thread::hardware_concurrency());
+}
+
 bool Loader::prepare(const std::vector<int>& devices, std::string& err) {
     int prev = 0;
     if (cudaGetDevice(&prev) != cudaSuccess) prev = 0;

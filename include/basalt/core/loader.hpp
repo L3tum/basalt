@@ -116,8 +116,20 @@ private:
 class Loader {
 public:
     static constexpr uint64_t kChunk = 16ull << 20;   ///< what a thread reads at once
+    static constexpr int kDefaultThreads = 8;         ///< what a Loader given no count runs on
+    static constexpr int kMaxAutoThreads = 16;        ///< the most a machine-derived count reaches
 
-    explicit Loader(int threads = 8);
+    /// The worker count a pass takes from the machine: one per logical processor `cores` reports, capped at
+    /// kMaxAutoThreads, and kDefaultThreads when the OS reports nothing (hardware_concurrency() of 0).  A pass's work is
+    /// independent file ranges, each written where that range alone goes - a quantizing conversion's blocks are 32
+    /// elements and a worker's piece is a whole number of them - so the count moves how fast a plan lands, never what
+    /// bytes it lands.  The cap bounds what the count costs: every worker holds two read slots of kChunk, page-locked
+    /// whenever the plan writes a card.
+    static int auto_threads(int cores);
+    /// auto_threads over the processors this machine reports.
+    static int auto_threads();
+
+    explicit Loader(int threads = kDefaultThreads);
     ~Loader();
     /// Makes its copy streams on `devices` now, which it keeps until it is destroyed: a start prepares its loader before
     /// it sizes anything from the free memory, so what the streams take on a card is not the caches'.  -1: the calling

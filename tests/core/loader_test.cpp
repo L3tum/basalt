@@ -1,7 +1,8 @@
 // The loader: file ranges land byte for byte in host memory and (with a device present) in device memory, on any
 // alignment and size, with every conversion, from a path or a descriptor, with items coalesced, counted exactly once,
 // copies of bytes the plan itself places run after its reads, its steps between the two, the reads that land on a card
-// before those that land in RAM (the start's bar says which), and a failure or a cancel reported.  The host cases need no GPU.
+// before those that land in RAM (the start's bar says which), a converted read's blocks the same at any worker count,
+// that count taken from the machine, and a failure or a cancel reported.  The host cases need no GPU.
 #include "loader_test_fixture.hpp"
 
 #include "basalt/core/loader.hpp"
@@ -327,24 +328,29 @@ void bf16_blocks(Conv conv) {
             check(false, "block device buffer");
             continue;
         }
-        LoadPlan plan;
-        LoadItem it;
-        it.file = plan.file(path);
-        it.off = off;
-        it.bytes = n * 2;
-        if (to_dev) it.dev = dev;
-        else it.host = got.data();
-        it.conv = conv;
-        plan.add(it);
-        Loader loader;
-        std::string err;
-        check(loader.run(plan, err), q8 ? "q8_0 run" : "q4_0 run");
-        if (to_dev) {
-            cudaMemcpy(got.data(), dev, got.size(), cudaMemcpyDeviceToHost);
-            cudaFree(dev);
+        // two worker counts: a piece's blocks are independent and land at that piece's offset, so the count moves the
+        // speed of a converted read and not its bytes
+        for (const int threads : {1, 5}) {
+            std::fill(got.begin(), got.end(), uint8_t{});
+            LoadPlan plan;
+            LoadItem it;
+            it.file = plan.file(path);
+            it.off = off;
+            it.bytes = n * 2;
+            if (to_dev) it.dev = dev;
+            else it.host = got.data();
+            it.conv = conv;
+            plan.add(it);
+            Loader loader(threads);
+            std::string err;
+            check(loader.run(plan, err), q8 ? "q8_0 run" : "q4_0 run");
+            if (to_dev) (void) cudaMemcpy(got.data(), dev, got.size(), cudaMemcpyDeviceToHost);
+            const std::string what = std::string(q8 ? "q8_0 blocks" : "q4_0 blocks") +
+                                     (to_dev ? " on the device" : " in host memory") + " at " +
+                                     std::to_string(threads) + " workers";
+            check(got == want, what.c_str());
         }
-        check(got == want, to_dev ? (q8 ? "q8_0 blocks on the device" : "q4_0 blocks on the device")
-                                  : (q8 ? "q8_0 blocks in host memory" : "q4_0 blocks in host memory"));
+        if (to_dev) cudaFree(dev);
     }
     {   // a range that is not whole blocks
         std::vector<uint8_t> out(64);
@@ -609,12 +615,29 @@ void descriptor(const TestFile& f) {
     basalt::platform::close_fd(fd);
 }
 
+// the worker count a start takes from its machine: one per processor up to the cap, the fixed default when the OS
+// names none (the count decides speed alone - see the block tests for its bytes)
+void auto_thread_count() {
+    check(Loader::auto_threads(0) == Loader::kDefaultThreads, "no processor count falls back to the default");
+    check(Loader::auto_threads(-4) == Loader::kDefaultThreads, "a negative count falls back to the default");
+    check(Loader::auto_threads(1) == 1, "one processor reads on one worker");
+    check(Loader::auto_threads(6) == 6, "a small machine reads on every processor");
+    check(Loader::auto_threads(Loader::kMaxAutoThreads) == Loader::kMaxAutoThreads, "the cap's last processor");
+    check(Loader::auto_threads(Loader::kMaxAutoThreads + 1) == Loader::kMaxAutoThreads, "past the cap stops at it");
+    check(Loader::auto_threads(4096) == Loader::kMaxAutoThreads, "a many-core machine stops at the cap");
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int want = hw > 0 ? std::min<int>((int) hw, Loader::kMaxAutoThreads) : Loader::kDefaultThreads;
+    const int here = Loader::auto_threads();
+    check(here == want && here >= 1, "this machine's count follows the rule");
+}
+
 }  // namespace loader_test
 
 using namespace loader_test;
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // FAIL lines survive a crash with stdout on a pipe
+    auto_thread_count();
     TestFile f((size_t) 40 << 20 | 777);
     host_ranges(f, 1);
     host_ranges(f, 8);
