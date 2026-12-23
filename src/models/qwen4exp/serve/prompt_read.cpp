@@ -96,6 +96,7 @@ bool PromptRead::refill_one(PfPart& p, std::string& e) {
     if (p.lent.empty()) return true;
     if (ov_copied) {
         for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
+        rt_.touch_residency();
         p.lent.clear();
         p.lent_chunk = 0;
         ov_copied = false;
@@ -291,6 +292,7 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
                 basalt::log::info("basalt batch", "async loan return: restored %zu slots, %zu windows before full publication",
                                   *restored, job.windows);
             }
+            if (*restored > 0) touch_residency();   // the published rows landed in the host table
             job.recorded.store(0, std::memory_order_relaxed);
             job.windows = 0;
             job.tail = nullptr;
@@ -656,7 +658,10 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             }
         p.lent_chunk = want;
     }
-    if (any) rt_.res_upload();
+    if (any) {
+        rt_.touch_residency();
+        rt_.res_upload();
+    }
     return true;
 }
 

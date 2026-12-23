@@ -60,6 +60,7 @@ int prefill(Context& context) {
                         lent.emplace_back((int32_t) i, host_res[i]);
                         host_res[i] = basalt::core::kNotResident;
                     }
+                context.touch_residency();
                 res_put(d_res);
                 borrow = xcache.device_slot(first);
                 borrow_bytes = xcache.slot_offsets() ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[first])
@@ -101,6 +102,7 @@ int prefill(Context& context) {
                 return 1;
             }
             for (const auto& [i, slot] : lent) host_res[(size_t) i] = slot;
+            context.touch_residency();
             res_put(d_res);
             basalt::log::info("basalt generate", "%zu lent slots refilled in %.1f ms", lent.size(),
                          std::chrono::duration<double, std::milli>(Clock::now() - tr).count());

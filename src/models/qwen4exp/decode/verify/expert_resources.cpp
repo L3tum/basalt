@@ -134,6 +134,7 @@ bool Verifier::dm_init(std::string& err) {
     // the tail holds every row of the windows this verifier takes (max_t_), up to its own cap; a window of more rows
     // than the tail holds stays host-planned (stage_batch), and the mixer split stays whole on CUDA0 instead of
     // cutting its rows below kDmMixMaxT (gs_init)
+    dm_res_gen_ = ~0ull;   // its mirrors start unknown: the first window scans whatever the counter says
     dm_rows_ = std::min(max_t_, rows);
     if (allow_series_) series_rows_ = basalt::models::qwen4exp::series::rows(dm_rows_, solo_max_t());
     const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_rows_, K = ss_->k;
@@ -345,6 +346,7 @@ void Verifier::dm_free() {
         if (h) cudaFreeHost(h);
     delete d;
     dm_ = nullptr;
+    dm_res_gen_ = ~0ull;
 }
 
 std::vector<std::string> Verifier::route_report() const {

@@ -219,6 +219,7 @@ int dispatch(Context& context) {
             .xpeers = xpeers,
             .drive = drive,
             .host_res = host_res,
+            .res_gen = context.res_gen,
             .res_put = res_put,
             .d_res = d_res,
             .thits = thits,

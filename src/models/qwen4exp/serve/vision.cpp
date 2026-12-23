@@ -448,6 +448,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
                 host_res[i] = basalt::core::kNotResident;
             }
         }
+    if (!p.lent.empty()) touch_residency();   // the verifier's scans read the table through its generation
     res_upload();
     std::string eerr;
     if (!vis_enc.attach(p.cache->device_slot(first), part_bytes(p, first), (int) tokens, eerr)) {

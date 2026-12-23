@@ -193,6 +193,14 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 draft_head_hint(n_dvocab_, need);
                 return false;
             }
+            // the mapped mirror a chain's re-fill of the masked rows stages through (chain_on_steps); without it
+            // the re-fill keeps the synchronous copy
+            if (n_xcap_ > 0 && hxlist_ == nullptr &&
+                !mtp_detail::mapped((size_t) n_xcap_ * 4, (void**) &hxlist_, (void**) &mxlist_)) {
+                (void) cudaGetLastError();
+                hxlist_ = nullptr;
+                mxlist_ = nullptr;
+            }
             rows_mapped_ = mapped;
             if (mapped) {
                 basalt::core::device_copy(dvocab_, map.data(), map.size() * 4, cudaMemcpyHostToDevice);

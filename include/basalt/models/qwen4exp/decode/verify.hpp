@@ -593,6 +593,11 @@ private:
     /// (tail_on).  refresh_ar() reads the host table before each window; false with `err` when the last commit could
     /// not be settled before the windows change graphs (settle_commit).
     bool ar_off_ = false;
+    /// The table generations dm_sync and refresh_ar last took a full reading at (VerifyHits::res_gen): a window
+    /// whose bump count matches has an unchanged table and an in-hand mirror.  ~0: nothing cached (no counter,
+    /// the first windows, or a scan whose upload or put failed -- mirror_unknown leaves the mirror unknown).
+    uint64_t dm_res_gen_ = ~0ull;
+    uint64_t ar_res_gen_ = ~0ull;
     bool ar_forced_ = false;   ///< --force-zero-doorbell: all_resident_ whatever the residency table says
     bool ar_on() const { return (all_resident_ && !ar_off_) || (g_ != nullptr && g_->dense()); }   // (a dense model has no experts to plan: its windows ring no layer)
     bool refresh_ar(std::string& err);
