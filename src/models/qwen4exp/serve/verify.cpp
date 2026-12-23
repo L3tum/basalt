@@ -321,7 +321,9 @@ int Engine::init_verify() {
         slot_adapter.assign((size_t) o.batch, -1);
     }
     if (turns && o.batch >= 2)
-        basalt::log::warn("basalt serve", "--kv %s with %d slots: the slots take turns (no batch kernels for this K/V)",
+        basalt::log::warn("basalt serve",
+                          "--kv %s with %d slots: the slots take turns on the solo windows (no batch kernels for this K/V): no batched window "
+                          "reads, no prompt folding, no two-chain pipeline and no async expert loan return",
                           o.kv.c_str(), o.batch);
     if (o.batch > 0 && !turns) {
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
