@@ -4,9 +4,9 @@
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/diag.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -496,11 +496,12 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
 
 // the card has room for another captured graph
 Dflash2Drafter::GraphRoom Dflash2Drafter::graph_room(bool solo) {
-    size_t vfree = 0, vtot = 0;
+    // the budget's remaining when budgeted, the card's free VRAM otherwise; an unreadable reading is not ok
+    bool known = false;
+    const size_t vfree = (size_t) basalt::core::vram_room(&known);
     const int64_t min_mb = (int64_t) basalt::core::exp_flag(
         "df_graph_min_mb", (double) graph_default_min_mib(solo, basalt::platform::gpu_memory_pages()));
-    const cudaError_t status = basalt::core::gpu_mem_info(&vfree, &vtot);
-    return graph_room_from(status, vfree, min_mb);
+    return graph_room_from(known ? cudaSuccess : cudaErrorUnknown, vfree, min_mb);
 }
 
 bool Dflash2Drafter::graph_position_ok(int sess, int64_t pos, int block) {

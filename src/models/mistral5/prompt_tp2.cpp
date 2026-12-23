@@ -4,7 +4,10 @@
 #include "models/mistral5/prompt.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/tp_prompt_coord.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/log.hpp"

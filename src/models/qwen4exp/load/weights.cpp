@@ -35,7 +35,19 @@ int weights(Context& context) {
     if (!o.mmap_experts && o.shared_expert_arena.empty()) {
         bool known = false;
         const uint64_t budget = basalt::platform::ram_budget(&known);
-        if (known && expert_total_bytes > budget) {
+        // fail closed beside a RAM budget: with the engine's own usage unreadable (`known` false) the budget's
+        // remaining is no reading at all, and copying every expert into RAM is exactly what this guard exists to
+        // stop.  Off the budget, no pinnable reading is no refusal, as before
+        const bool refuse = basalt::platform::ram_budget_on() ? (!known || expert_total_bytes > budget)
+                                                              : (known && expert_total_bytes > budget);
+        if (refuse) {
+            if (!known) {   // budget mode only: the experts cannot be weighed against the budget's remaining
+                basalt::log::error("basalt", "the experts need %.1f GiB of RAM, the engine's own RAM use cannot be "
+                                     "read to weigh them against --ram-budget-mib; drop the budget, or use "
+                                     "--resident-experts or --mmap-experts",
+                             (double) expert_total_bytes / 1073741824.0);
+                return 1;
+            }
             // the figure the engine may still take is the budget's remaining in budget mode, the host's pinnable
             // RAM off it
             const uint64_t avail_shown = basalt::platform::ram_budget_on()

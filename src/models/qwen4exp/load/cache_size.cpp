@@ -464,12 +464,20 @@ int cache_size(Context& context) {
             if (fit_mib >= kSmallReserveMib) {
                 const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
                 size_t avail_r = 0;
+                // the room under the smaller reserve: with --vram-budget-mib on, the budget's remaining less the
+                // reserve this branch installs (unlike the RAM helper, vram_room does not hold the reserve as its
+                // margin - it lives at the planning sites, and the cache must sit under the same reserve the
+                // off-budget branch sizes against); the card's free VRAM under the reserve otherwise, where a
+                // refused re-read stops the start
                 if (basalt::core::vram_budget_on()) {
                     bool known_r = false;
-                    avail_r = basalt::core::vram_room(&known_r);
-                    if (!known_r) return fatal_start_error("cannot read the budget's remaining VRAM");
-                } else if (basalt::core::gpu_mem_info_after_reserve((size_t) r << 20, &avail_r, nullptr) != cudaSuccess) {
-                    return fatal_start_error("cannot read free VRAM for the smaller reserve");
+                    const uint64_t room_r = basalt::core::vram_room(&known_r);
+                    if (!known_r) return fatal_start_error(basalt::core::vram_room_refusal("the smaller reserve"));
+                    const uint64_t reserve_r = (uint64_t) r << 20;
+                    avail_r = room_r > reserve_r ? room_r - reserve_r : 0;
+                } else {
+                    if (basalt::core::gpu_mem_info_after_reserve((size_t) r << 20, &avail_r, nullptr) != cudaSuccess)
+                        return fatal_start_error("cannot read free VRAM for the smaller reserve");
                 }
                 int64_t s2 = slots_within_budget(profile_blobs,
                                                  (int64_t) avail_r - (prefill_b + draft_bind + late_b),
