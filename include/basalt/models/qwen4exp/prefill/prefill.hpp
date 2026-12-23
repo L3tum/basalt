@@ -121,9 +121,9 @@ public:
     /// Owed its measurement (ms/token at chunk_list 256,512,1024,2048,4096 per pack on the rig): the old 2048
     /// predates the streamed path carrying NVFP4 and the GPU grouping of the MMQ walk, and below 2048 it only ever
     /// bought the staging DMA's overlap with the CPU share - which a rig without the CPU pool never had.
-    /// The floor a rig with the CPU expert pool keeps (engine_run's): staging there overlaps the CPU share's rows
-    /// with the DMA, and a short prompt's share only exists below it.
     static constexpr int64_t kStreamAllMinDefault = 256;
+    /// The floor a rig with the CPU expert pool keeps (engine_run's): staging there overlaps the CPU share's rows
+    /// with the DMA, and a short prompt's share only exists below it.  The link probe raises from it, never under it.
     static constexpr int64_t kStreamAllMinCpuPool = 2048;
     static constexpr int64_t kStreamAllMinPeer = 6144;
     /// One card on a slow link raises the size with the link's time per pass (load/helpers' stream_all_min_for_gbps),

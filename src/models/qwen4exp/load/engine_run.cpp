@@ -210,9 +210,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::PeerExperts::set_capacity(64 * 10);   // a wide window's peer entries (64 rows of 10 routed experts)
     basalt::core::set_peer_portable(o.peer_device >= 1 || split_mode);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
     // the prompt chunk size from which every expert streams: a second card keeps its share of the shorter chunks;
-    // a single card that lends the CPU expert pool keeps the old floor (a staged chunk overlaps the CPU share's
+    // a single card that lends the CPU expert pool keeps the pool's floor (a staged chunk overlaps the CPU share's
     // rows with the staging DMA, and that share only exists below it); a single card without the pool streams from
-    // the chunk grid's granularity (prefill.hpp's kStreamAllMinDefault)
+    // the chunk grid's granularity (prefill.hpp's kStreamAllMinDefault).  The startup link probe only raises these
+    // (below), never under them.
     const bool cpu_tier = !(o.peer_device >= 1 || split_mode) && o.batch <= 0 && !o.no_pool;
     basalt::prefill::Prefill::set_stream_all_min(o.peer_device >= 1 || split_mode
                                                      ? basalt::prefill::Prefill::kStreamAllMinPeer
@@ -487,13 +488,21 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             basalt::log::info("basalt generate", "adaptive tier: at most %d swaps a round (%.1f GB/s link)", swaps, main_link_gbps);
         o.adapt_swaps = swaps;
     }
-    // one card: the chunk size from which every expert streams follows the probed link (a second card keeps its own)
+    // one card: the chunk size from which every expert streams follows the probed link (a second card keeps its own).
+    // The tier's own floor is a lower bound, and the CPU expert pool's is the pool's share of the chunks under it: a
+    // staged chunk overlaps that share's rows with the staging DMA, so a fast link only moves the crossover up.
     if (!(o.peer_device >= 1 || split_mode) && main_link_gbps > 0.0) {
-        const int64_t sam = stream_all_min_for_gbps(main_link_gbps, basalt::prefill::Prefill::kStreamAllMinDefault,
-                                                    basalt::prefill::Prefill::kStreamAllMinCap);
+        const int64_t tier_floor = cpu_tier ? basalt::prefill::Prefill::kStreamAllMinCpuPool
+                                            : basalt::prefill::Prefill::kStreamAllMinDefault;
+        // stream_all_min_for_gbps returns at least its base, so this never falls under the tier's floor
+        const int64_t sam = stream_all_min_for_gbps(main_link_gbps, tier_floor, basalt::prefill::Prefill::kStreamAllMinCap);
         basalt::prefill::Prefill::set_stream_all_min(sam);
-        if (sam != basalt::prefill::Prefill::kStreamAllMinDefault)
+        if (sam > tier_floor)
             basalt::log::info("basalt generate", "prompt chunks stream every expert from %lld tokens on (%.1f GB/s link)",
+                              (long long) sam, main_link_gbps);
+        else if (sam > basalt::prefill::Prefill::kStreamAllMinDefault)
+            basalt::log::info("basalt generate",
+                              "prompt chunks stream every expert from %lld tokens on (%.1f GB/s link, cpu expert pool floor)",
                               (long long) sam, main_link_gbps);
     }
     if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
