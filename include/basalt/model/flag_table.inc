@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 1693f5b09d042b19123172bcdd642ad972804dade754e8721297ccbc5af17ccc
+// table sha256 9bdffc333465de2ef184cc34ad448e2388cbb56162f0a37417a79d6b33acfe9b
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -24,6 +24,7 @@ BASALT_FLAG(conversation_cache_eviction, "--conversation-cache-eviction", Choice
 BASALT_FLAG(conversation_cache_mib, "--conversation-cache-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_min_free_mib, "--conversation-cache-min-free-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_min_tokens, "--conversation-cache-min-tokens", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(conversation_cache_page_lock, "--conversation-cache-page-lock", Choice, true, false, 0x0, 0x0, 0, "on|off", "--conversation-cache-page-lock: on or off", "basalt")
 BASALT_FLAG(conversation_cache_park_mode, "--conversation-cache-park-mode", Choice, true, false, 0x0, 0x0, 0, "auto|stream|image", "--conversation-cache-park-mode: auto, stream or image", "basalt")
 BASALT_FLAG(conversation_cache_prefault_mib, "--conversation-cache-prefault-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_slots, "--conversation-cache-slots", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
@@ -46,6 +47,7 @@ BASALT_FLAG(diag_rows, "--diag-rows", Int, false, false, 0x50, 0x0, 0, "", "", "
 BASALT_FLAG(diag_serial_prompt, "--diag-serial-prompt", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_sleep_refuse, "--diag-sleep-refuse", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_teacher, "--diag-teacher", Switch, false, false, 0x112, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(diag_tensor_link, "--diag-tensor-link", Choice, false, false, 0x201, 0x0, 0, "host|p2p", "--diag-tensor-link: host or p2p", "basalt")
 BASALT_FLAG(diag_tier_frozen, "--diag-tier-frozen", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_tier_ram, "--diag-tier-ram", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(diag_tier_vram, "--diag-tier-vram", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")

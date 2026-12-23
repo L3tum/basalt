@@ -1,6 +1,6 @@
 name: CI
 
-# One workflow, three jobs. publish builds Basalt's docker image through the shared reusable workflow
+# One workflow, four jobs. publish builds Basalt's docker image through the shared reusable workflow
 # (l3tum/reusable-workflows/publish-forgejo) and pushes it to the internal registry everywhere except pull
 # requests; lint runs the fast checks on their own; test builds the engine on a Linux runner and runs the
 # cpu-labelled ctest tests and the server tests; gpu-test runs the gpu-labelled ctest tests on the self-hosted
@@ -98,6 +98,7 @@ jobs:
         run: |
           node serve/tests/test_web_logs.cjs
           node serve/tests/test_web_monitor.cjs
+          node serve/tests/test_web_config.cjs
       - name: Tool tests
         run: python -m pytest tools/test_bench_flags.py tools/test_bench_fixtures.py tools/test_serve_launcher.py tools/test_tokenizer.py tools/test_community_gate.py tools/test_community_sync.py tools/test_llm_review.py tools/test_tools_fixes.py tools/test_iq_fixture.py tools/test_model_metadata.py tools/test_model_registry.py tools/quality_suite/test_score.py -n auto --dist worksteal -q
       - name: Converter tests
@@ -175,6 +176,14 @@ jobs:
           export TEMP="$PWD/build/tmp" TMP="$PWD/build/tmp" TMPDIR="$PWD/build/tmp"
           ctest --test-dir build -L cpu -LE avx512 -j 4 --output-on-failure --timeout 300
 
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-${{ github.job }}-${{ github.run_id }}
+          path: build/Testing/Temporary/
+          if-no-files-found: ignore
+
       - name: Server tests
         run: python -m pytest serve/tests -n auto --dist worksteal -q --ignore=serve/tests/test_ram_budget_integration.py --ignore=serve/tests/test_vram_budget_integration.py
 
@@ -236,6 +245,14 @@ jobs:
           # two at a time: every test opens a CUDA context on the same card, and the graph-capture and checkpoint
           # tests hold real device memory while they run
           ctest --test-dir build -L gpu -j 2 --output-on-failure --timeout 900
+
+      - name: Upload test logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-${{ github.job }}-${{ github.run_id }}
+          path: build/Testing/Temporary/
+          if-no-files-found: ignore
 
       - name: Server tests
         # the two budget integration tests each load a real model and drive a full serve start: not on CI

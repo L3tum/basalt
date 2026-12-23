@@ -217,31 +217,35 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     // free RAM beside it is not the constraint then), the reserve margin already sitting inside that reading;
     // off it stays the host reading the copy is sized against (`pin` reads the pinnable figure, as everywhere).
     // An unreadable own usage fills nothing (fail-closed).
-    uint64_t avail;
-    uint64_t reserve;
+    const uint64_t ram_res = basalt::platform::ram_reserve();
+    uint64_t usable;
+    uint64_t extra;   // the staging headroom above the plain reserve, applied off-budget only (the budget's
+                      // remaining is spendable as-is)
     if (basalt::platform::ram_budget_on()) {
         bool known = false;
-        avail = basalt::platform::ram_budget(&known);
+        usable = basalt::platform::ram_budget(&known);
+        extra = 0;
         if (!known) return 0;
-        reserve = 0;
     } else {
-        avail = basalt::platform::host_available_memory(hm) ? (pin ? hm.pinnable : hm.available) : 0;
-        reserve = top_up_reserve(basalt::platform::ram_reserve());
+        if (!basalt::platform::host_available_memory(hm)) return 0;
+        usable = basalt::platform::ram_usable(hm, ram_res, pin);
+        const uint64_t reserve = top_up_reserve(ram_res);
+        extra = reserve > ram_res ? reserve - ram_res : 0;
     }
-    if (avail <= reserve) return 0;
+    if (usable <= extra) return 0;
     // the experts no tier holds; what of them stays in the file keeps the file cache's floor free beside the reserve
     uint64_t want = 0;
     for (int32_t l = 0; l < (int32_t) n_layers_; ++l)
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e)
             if (complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] == kNoComplement && !skip(l, e))
                 want += blob_bytes_at(l, e);
-    const uint64_t keep = file_cache_keep(avail, reserve, pin, want, file_cache_);
+    const uint64_t keep = file_cache_keep(usable, extra, pin, want, file_cache_);
     // the budget's remaining is the room either way, so the pinned extra (the pinnable gap the pin has to spare)
-    // applies only off-budget
+    // applies only off-budget (only there was the host reading taken at all)
     const uint64_t keep_b = basalt::platform::ram_budget_on()
         ? keep
         : (pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep);
-    const uint64_t room = ram_tier_room(avail, reserve + keep_b, pin);
+    const uint64_t room = ram_tier_room(usable, extra + keep_b, pin);
     // hottest first, as many as fit
     std::vector<std::pair<int32_t, int32_t>> pick;
     std::vector<uint64_t> at;
@@ -411,6 +415,7 @@ bool FileExpertSource::spare_release(int64_t layer, int64_t in) {
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     if (i >= complement_offsets_.size() || complement_offsets_[i] == kNoComplement) return false;
     const uint64_t off = complement_offsets_[i];
+    if (complement_shared_.valid() && off < complement_bytes_) return false;
     uint64_t cap = blob_bytes_at(layer, in);
     if (auto it = spare_cap_.find(off); it != spare_cap_.end()) {
         cap = it->second;
@@ -446,6 +451,7 @@ bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, in
     if (!has_resident(layer, in) || has_resident(layer, out) || exchange_buffer(q) == nullptr) return false;
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
+    if (complement_shared_.valid() && complement_offsets_[i_in] < complement_bytes_) return false;
     const uint64_t out_bytes = blob_bytes_at(layer, out);
     uint64_t in_cap = blob_bytes_at(layer, in);
     if (auto it = spare_cap_.find(complement_offsets_[i_in]); it != spare_cap_.end()) in_cap = it->second;
