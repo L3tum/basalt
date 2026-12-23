@@ -136,8 +136,6 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         err = core::vram_room_refusal(s_.name);
         return false;
     }
-    uint64_t total_b = 0;
-    std::string why;
     one_each_ = one_each;
     auto slots_in = [&](uint64_t room, uint64_t left_free) { return (int) core::policy::slots_beside(room, left_free, one_each, n_expert_); };
     if (!load_rank(err)) return false;
@@ -266,12 +264,17 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (s_.host.open && !s_.host.open(err)) return false;
     host_bytes_ = s_.host.bytes ? s_.host.bytes() : 0;
     uint64_t usable = read_usable();
-    if (unified && s_.host.open && core::device_memory(-1, free_b, total_b, why)) {
-        main_homes = std::min(main_homes, main_homes_in(free_b));
-        copies = std::min(copies, copies_in(free_b));
-        if (cap_per_layer_ >= 0) {
-            main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
-            copies = (int) std::min<int64_t>(copies, cap_per_layer_);
+    if (unified && s_.host.open) {
+        // a fresh reading for the homes' cap: the budget's remaining when budgeted, the card's free VRAM otherwise
+        bool known = false;
+        free_b = core::vram_room(&known);
+        if (known) {
+            main_homes = std::min(main_homes, main_homes_in(free_b));
+            copies = std::min(copies, copies_in(free_b));
+            if (cap_per_layer_ >= 0) {
+                main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
+                copies = (int) std::min<int64_t>(copies, cap_per_layer_);
+            }
         }
     }
     // On a unified-memory GPU, GPU allocations and host RAM can draw from one
@@ -371,9 +374,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (homes_.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;
         usable = read_usable();
-        if (unified && core::device_memory(-1, free_b, total_b, why)) {
-            main_homes = std::min(main_homes, main_homes_in(free_b));
-            if (cap_per_layer_ >= 0) main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
+        if (unified) {
+            // a fresh reading for the homes' cap: the budget's remaining when budgeted, the card's free VRAM otherwise
+            bool known = false;
+            free_b = core::vram_room(&known);
+            if (known) {
+                main_homes = std::min(main_homes, main_homes_in(free_b));
+                if (cap_per_layer_ >= 0) main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
+            }
         }
         // and they read through the OS file cache, which keeps its floor beside the reserve (the ring holds a prompt's
         // reads, so only the layers count)
@@ -400,9 +408,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                                      (homes_.ram == 0 || (cap_per_layer_ < 0 && s_.resident_budget == 0));
         if (want_direct_ssd && open_direct_staging(max_blob)) {
             direct_vram_ssd_ = true;
-            if (core::device_memory(-1, free_b, total_b, why)) {
-                main_homes = std::min(main_homes, main_homes_in(free_b));
-                if (cap_per_layer_ >= 0) main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
+            {
+                // a fresh reading for the homes' cap: the budget's remaining when budgeted, the card's free VRAM otherwise
+                bool known = false;
+                free_b = core::vram_room(&known);
+                if (known) {
+                    main_homes = std::min(main_homes, main_homes_in(free_b));
+                    if (cap_per_layer_ >= 0) main_homes = (int) std::min<int64_t>(main_homes, cap_per_layer_);
+                }
             }
             ram_slots = 0;
             homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, /*ram_slots=*/0, ram_cap);

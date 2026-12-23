@@ -58,6 +58,11 @@ int main() {
     base.pinnable = 64 * GiB;
     base.ram_reserve = 2 * GiB;
     check(pinned_after_cache(base).experts == 1000 * MiB, "the experts no cache slot holds");
+    // the budget's fail-closed shape the loader sends (the start refuses before this when the reading is unknown):
+    // this pins the contract against a fallback to the full complement
+    PinFacts failclosed = base;
+    failclosed.pinnable = 0;
+    check(pinned_after_cache(failclosed).experts == 0, "a budget that cannot be honoured locks no expert pages");
     PinFacts lend = base;
     lend.prompt_lends = true;
     lend.lend_auto = true;

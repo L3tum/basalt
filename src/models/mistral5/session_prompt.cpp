@@ -126,11 +126,9 @@ int Session::chunk_from() const {
 uint64_t Session::prompt_room_wanted(int64_t tokens) {
     if (m_.tp2()) return 0;   // the tensor pair's prompt borrows from its expert store as it begins
     if (tokens <= chunk_from() || prompt_->began()) return 0;
-    size_t free_b = 0, total_b = 0;
-    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-        cudaGetLastError();
-        return 0;
-    }
+    // the budget's remaining when --vram-budget-mib is on, the card's free VRAM otherwise; 0 when the reading is
+    // unreadable, as the failed gpu_mem_info read did before
+    const uint64_t free_b = core::vram_room();
     return m_.tier()->closed_wanted(free_b);
 }
 

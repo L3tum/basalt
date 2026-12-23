@@ -95,8 +95,19 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
     p.pool = std::make_unique<cpu::ExpertPool>(cpu::start_pool_workers(cfg.pool_workers, cfg.pool_affinity_given, aff), aff);
     // the RAM tier: every expert of every layer, one span a layer, read in the start's one pass
     for (int l = 0; l < p.NL; ++l) p.ram_total += core::ram_padded(p.blob_bytes(l) * (uint64_t) p.NE);
-    if (!tp_ram_fits(p.ram_total, cfg.resident_budget, platform::pinnable_memory(), cfg.host_staging,
-                     platform::ram_reserve(), err)) return false;
+    // the lockable RAM the tier is checked against: with a RAM budget the budget's remaining (the tier's pages are
+    // resident, they spend it), what the machine pins otherwise; an unreadable own usage refuses the start.  The
+    // budget's remaining already holds the reserve as its margin, so tp_ram_fits gets reserve 0 there and takes it
+    // once; off-budget it takes the plain reserve above the raw pinnable figure, as always.
+    if (basalt::platform::ram_budget_on()) {
+        bool budget_known = false;
+        const uint64_t pin_room = basalt::platform::ram_budget(&budget_known, true);
+        if (!budget_known) return refuse(err, "cannot read the engine's own usage for the RAM expert tier");
+        if (!tp_ram_fits(p.ram_total, cfg.resident_budget, pin_room, cfg.host_staging, 0, err)) return false;
+    } else if (!tp_ram_fits(p.ram_total, cfg.resident_budget, platform::pinnable_memory(), cfg.host_staging,
+                            platform::ram_reserve(), err)) {
+        return false;
+    }
     const bool huge = !core::pin_reaches_cma(p.ram_total);
     p.ram.resize((size_t) p.NL);
     const int file = reads.file_fd(cfg.fd);

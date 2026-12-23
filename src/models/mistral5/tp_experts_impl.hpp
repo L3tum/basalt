@@ -13,6 +13,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
@@ -483,8 +484,12 @@ struct TpExpertStore::Impl {
         bool ok = true;
         for (int r = 0; r < 2; ++r)
             on_rank(r, worker, [&] {
-                size_t f = 0, t = 0;
-                if (core::gpu_mem_info(&f, &t) != cudaSuccess) { cudaGetLastError(); ok = false; }
+                // rank 0 is the primary card a --vram-budget-mib covers: the budget's remaining when budgeted
+                // (fail-closed), the card's free VRAM (host truth) otherwise - vram_room picks per device; rank 1 is
+                // a peer card and always reads host truth
+                bool known = false;
+                const uint64_t f = core::vram_room(&known);
+                if (!known) { ok = false; out[r] = 0; return; }
                 out[r] = f;
             });
         return ok;

@@ -104,7 +104,8 @@ int cache_size(Context& context) {
     int64_t gs_budget = 0;
     int d0 = 0;
     if (o.peer_device >= 1) {
-        int d0 = 0, count = 0;
+        // d0 is the outer declaration: the gs_cuda0_bytes/gs_decide calls below the block read it too
+        int count = 0;
         size_t f1 = 0, t1 = 0;
         cudaGetDevice(&d0);
         // the primary card's reading is the budget's remaining when budgeted; the peer's stays host-truth
@@ -285,7 +286,18 @@ int cache_size(Context& context) {
             pf.ram_known = basalt::platform::host_available_memory(hm);
             const uint64_t ram_res = basalt::platform::ram_reserve();
             const uint64_t plan_res = basalt::core::plan_reserve(ram_res);
-            pf.pinnable = pf.ram_known ? basalt::platform::ram_usable(hm, ram_res, true) : 0;
+            // the lockable RAM the pin plan may take: with a RAM budget the budget's remaining (fail-closed), the
+            // cgroup-aware host reading otherwise - the same reading the file's other pin plans size from
+            const bool budgeted = basalt::platform::ram_budget_on();
+            bool budget_known = false;
+            const uint64_t budget_room = basalt::platform::ram_budget(&budget_known, true);
+            // fail-closed: beside a budget an unreadable own usage cannot honour the pins, so the start refuses
+            // (off-budget an unreadable host keeps the old shape: the pin plan pins everything it fits)
+            if (budgeted && !budget_known)
+                return fatal_start_error(basalt::core::vram_room_refusal("the pin plan"));
+            pf.ram_known = budgeted || pf.ram_known;
+            pf.pinnable = budgeted ? budget_room
+                                   : (pf.ram_known ? basalt::platform::ram_usable(hm, ram_res, true) : 0);
             pf.ram_reserve = plan_res > ram_res ? plan_res - ram_res : 0;
             if (o.prompt_cache > 0) {
                 uint64_t bytes = 0;
@@ -390,6 +402,14 @@ int cache_size(Context& context) {
                 size_t avail_r = 0;
                 if (basalt::core::gpu_mem_info_after_reserve((size_t) r << 20, &avail_r, nullptr) != cudaSuccess)
                     return fatal_start_error("cannot read free VRAM for the smaller reserve");
+                // the room under the smaller reserve: the budget's remaining when --vram-budget-mib is on (the
+                // reserve is a margin already inside that reading, so the shrink cannot add room), the card's free
+                // VRAM under the reserve otherwise
+                if (basalt::core::vram_budget_on()) {
+                    bool known_r = false;
+                    avail_r = basalt::core::vram_room(&known_r);
+                    if (!known_r) return fatal_start_error("cannot read the budget's remaining VRAM");
+                }
                 int64_t s2 = ((int64_t) avail_r - (((int64_t) prefill_mib << 20) + draft_bind + late_b)) / blob;
                 if (!profile.empty()) s2 = std::min<int64_t>(s2, (int64_t) profile.size());
                 if (s2 >= min_slots) {

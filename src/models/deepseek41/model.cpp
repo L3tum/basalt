@@ -873,9 +873,11 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
     const auto can_fit_vhead = [&](int card, uint64_t need_bytes) -> bool {
         if (!q6k_head || card < 0 || card >= cards()) return false;
         core::OnDevice here(card_device(card));
-        uint64_t free_b = 0, total_b = 0;
-        std::string why;
-        if (!core::device_memory(-1, free_b, total_b, why)) return false;
+        // the budget's remaining when --vram-budget-mib covers this card, the card's free VRAM otherwise; an
+        // unreadable reading keeps the proxy off the card, as the failed device_memory read did
+        bool known = false;
+        const uint64_t free_b = core::vram_room(&known);
+        if (!known) return false;
         const core::ExpertTier* t = shared_tier_[(size_t) card].tier.get();
         const int64_t total_exp = (int64_t) tier_n_[(size_t) card] * (int64_t) pack_.geo.n_expert;
         const core::ExpertTier::Reserve tr = tier_reserve(card);

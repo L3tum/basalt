@@ -51,9 +51,19 @@ int vision(Context& context) {
             ap.table_bytes = table_b;
             ap.expert_bytes = context.expert_total_bytes != nullptr ? *context.expert_total_bytes : 0;
             ap.carveout_free = own_free;
-            ap.ram_available = basalt::platform::available_memory();
+            // the RAM the table's copy is sized from: with a RAM budget the budget's remaining and no reserve of
+            // its own (the margin is already inside that reading, and auto_ple_in_ram takes the plan's margins from
+            // ap.ram_reserve), off-budget the machine's free RAM beside the reserve, as always
+            if (basalt::platform::ram_budget_on()) {
+                bool budget_known = false;
+                ap.ram_available = basalt::platform::ram_budget(&budget_known);
+                if (!budget_known) ap.ram_available = 0;
+                ap.ram_reserve = 0;
+            } else {
+                ap.ram_available = basalt::platform::available_memory();
+                ap.ram_reserve = basalt::platform::ram_reserve();
+            }
             ap.commit_available = basalt::platform::available_commit();
-            ap.ram_reserve = basalt::platform::ram_reserve();
             if (auto_ple_in_ram(ap)) {
                 o.ple_io = "ram";
                 basalt::log::info("basalt generate", "n-gram table: auto-selected --ple-io ram on integrated GPU (%.2f GiB)",

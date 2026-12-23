@@ -80,24 +80,28 @@ int resident_load(Context& context) {
             basalt::platform::HostMemory hm;
             const bool have_hm = basalt::platform::host_available_memory(hm);
             const uint64_t avail = have_hm ? (o.resident_pin ? hm.pinnable : hm.available) : 0;
-            const uint64_t usable = have_hm ? basalt::platform::ram_usable(hm, ram_res, o.resident_pin) : 0;
+            // the reading the copy and its file cache are sized from: with a RAM budget the budget's remaining (the
+            // machine's free RAM beside the budget is not the constraint then; the reserve is a margin already inside
+            // that reading), the cgroup-aware host reading otherwise
+            const bool budgeted = basalt::platform::ram_budget_on();
+            bool budget_known = false;
+            const uint64_t budget_left = basalt::platform::ram_budget(&budget_known);
+            const uint64_t usable = budgeted ? (budget_known ? budget_left : 0)
+                                             : (have_hm ? basalt::platform::ram_usable(hm, ram_res, o.resident_pin) : 0);
             const uint64_t base_extra = resident_headroom > ram_res ? resident_headroom - ram_res : 0;
             const uint64_t total = basalt::platform::total_physical_memory();
             const uint64_t phys_host = total > 0 ? total : (have_hm ? hm.host_available : avail);
             const basalt::platform::HostMemory total_hm = hm.capacity(phys_host);
             uint64_t cache_keep =
                 basalt::core::file_cache_keep(usable, base_extra, o.resident_pin, complement, *context.file_cache);
-            if (o.resident_pin) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
+            // the budget's remaining is the room either way, so the pinned extra (the pinnable gap the pin has to
+            // spare) applies only off-budget
+            if (o.resident_pin && !budgeted) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
             resident_headroom += cache_keep;
             const uint64_t extra = base_extra + cache_keep;
-            const uint64_t room_avail = basalt::platform::ram_budget_on()
-                ? [&] {
-                      // beside a RAM budget the copy's room is the budget's remaining: the machine's free RAM beside
-                      // it is not the constraint then (fail-closed: an unreadable own usage leaves no room)
-                      bool known = false;
-                      const uint64_t left = basalt::platform::ram_budget(&known);
-                      return known ? left : 0;
-                  }()
+            // the copy's room: the budget's remaining beside a budget (fail-closed: an unreadable own usage leaves
+            // no room), the host reading otherwise
+            const uint64_t room_avail = budgeted ? (budget_known ? budget_left : 0)
                 : have_hm ? basalt::core::ram_tier_room(hm, ram_res, o.resident_pin, extra)
                           : basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
             const uint64_t room_total = basalt::core::ram_tier_room(total_hm, ram_res, o.resident_pin, extra);

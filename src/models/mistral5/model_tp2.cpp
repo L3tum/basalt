@@ -7,6 +7,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
@@ -756,8 +757,13 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
             return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
 
-    size_t free0 = 0, total0 = 0, free1 = 0, total1 = 0;
-    core::gpu_mem_info(&free0, &total0);
+    // rank 0 is the primary card the --vram-budget-mib covers: its room is the budget's remaining when budgeted
+    // (fail-closed), the card's free VRAM otherwise.  Rank 1 is a peer card; it keeps the host-truth reading.
+    bool known0 = false;
+    uint64_t free0 = 0;
+    { const core::OnDevice on(device_); free0 = core::vram_room(&known0); }
+    if (!known0) return fail(core::vram_room_refusal("mistral5"));
+    size_t free1 = 0, total1 = 0;
     tp_worker_->run([&] { core::gpu_mem_info(&free1, &total1); });
 
     const int def_reserve = models::default_vram_reserve_mib(models::kMistral5Reserve, 2);

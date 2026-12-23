@@ -57,17 +57,25 @@ bool SessionRuntime::reserve_checkpoints() {
     const uint64_t reserve_ram = basalt::platform::ram_reserve();
     basalt::platform::HostMemory hm;
     const bool have_hm = basalt::platform::host_available_memory(hm);
-    const uint64_t budget = have_hm ? basalt::platform::ram_usable(hm, reserve_ram, true)
-                                    : basalt::platform::ram_budget(&known);
-    if (have_hm) known = true;
-    const uint64_t eff_reserve = have_hm ? basalt::platform::effective_ram_reserve(hm, reserve_ram, true) : reserve_ram;
-    const uint64_t free_ram = have_hm ? hm.pinnable : (known ? budget + reserve_ram : 0);
+    // with a RAM budget the pool is sized from the budget's remaining (the machine's free RAM beside the budget is
+    // not the constraint then, and the budget's own cap replaces the reserve's purpose); off it stays the host
+    // reading, cgroup-aware.  An unreadable own usage turns the pool off (fail-closed).
+    const uint64_t budget = basalt::platform::ram_budget_on()
+        ? basalt::platform::ram_budget(&known, true)
+        : (have_hm ? (known = true, basalt::platform::ram_usable(hm, reserve_ram, true))
+                   : basalt::platform::ram_budget(&known));
+    const uint64_t eff_reserve = have_hm && !basalt::platform::ram_budget_on()
+        ? basalt::platform::effective_ram_reserve(hm, reserve_ram, true) : reserve_ram;
+    const uint64_t free_ram = have_hm && !basalt::platform::ram_budget_on()
+        ? hm.pinnable : (known ? budget + eff_reserve : 0);
     const uint64_t headroom = basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::kBounceBytes;
     size_t pool = asked;
     if (known) {
         const uint64_t allowed = budget > headroom ? budget - headroom : 0;
         const uint64_t fit = held + allowed / bytes;   // one block stays for the save in flight
         pool = fit > 1 ? (size_t) std::min<uint64_t>(asked, fit - 1) : 0;
+    } else if (basalt::platform::ram_budget_on()) {
+        pool = 0;   // fail-closed: an unreadable own usage cannot honour the pool's page locks
     }
     size_t pinned = 0;
     if (pool < 2) {

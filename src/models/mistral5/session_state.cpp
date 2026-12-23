@@ -125,8 +125,12 @@ uint64_t Session::kv_room_wanted(int64_t positions) {
         m_.tp_worker().run_pair(
             [&] {
                 const core::OnDevice on(m_.device(0));
-                ok[0] = core::gpu_mem_info(&fr[0], &tot[0]) == cudaSuccess;
-                if (!ok[0]) cudaGetLastError();
+                // rank 0 is the primary card the --vram-budget-mib covers: the budget's remaining when budgeted,
+                // host truth otherwise; an unreadable reading leaves no room, as the single-card path below
+                bool known = false;
+                fr[0] = core::vram_room(&known);
+                ok[0] = known;
+                if (!ok[0]) fr[0] = 0;
             },
             [&] {
                 ok[1] = core::gpu_mem_info(&fr[1], &tot[1]) == cudaSuccess;
@@ -213,8 +217,12 @@ void Session::kv_room_take() {
         m_.tp_worker().run_pair(
             [&] {
                 const core::OnDevice on(m_.device(0));
-                ok[0] = core::gpu_mem_info(&fr[0], &tot[0]) == cudaSuccess;
-                if (!ok[0]) cudaGetLastError();
+                // rank 0 is the primary card the --vram-budget-mib covers: the budget's remaining when budgeted,
+                // host truth otherwise; an unreadable reading leaves no room to take
+                bool known = false;
+                fr[0] = core::vram_room(&known);
+                ok[0] = known;
+                if (!ok[0]) fr[0] = 0;
             },
             [&] {
                 ok[1] = core::gpu_mem_info(&fr[1], &tot[1]) == cudaSuccess;

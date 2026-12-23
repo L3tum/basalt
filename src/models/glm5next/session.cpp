@@ -13,6 +13,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/device_copy.hpp"          // device_copy, a parked conversation's cells
 #include "basalt/core/gpu_mem_info.hpp"         // gpu_mem_info, the card room a window is sized from
+#include "basalt/core/vram_budget.hpp"           // vram_room, the budget's remaining when --vram-budget-mib is on
 #include "basalt/core/conversation_cache.hpp"   // ConversationKv, what a parked conversation keeps by position
 #include "basalt/core/checkpoint_regions.hpp"   // RunningState
 #include "basalt/kernels/sampler.hpp"
@@ -137,9 +138,13 @@ int GlmSession::window_cap() {
     // One token's worth of window, the plan's own cost plus the attention's workspace, and the margin the plan leaves.
     const uint64_t one = window_cost(g, context_, 1);
     for (int pass = 0;; ++pass) {
-        size_t free_now = 0, total_bytes = 0;
-        if (basalt::core::gpu_mem_info(&free_now, &total_bytes) != cudaSuccess) return std::numeric_limits<int>::max();
-        const uint64_t free_bytes = (uint64_t) free_now + scratch;
+        // the room a window is sized from: the budget's remaining when --vram-budget-mib is on (the card's free
+        // VRAM beside the budget is not the constraint then), the card's free VRAM otherwise.  An unreadable
+        // reading leaves the cap unbounded, as the failed gpu_mem_info did before.
+        bool budget_known = false;
+        const uint64_t room = basalt::core::vram_room(&budget_known);
+        if (!budget_known) return std::numeric_limits<int>::max();
+        const uint64_t free_bytes = room + scratch;
         const int cap = fit_window(g, context_, free_bytes > own ? free_bytes - own : 0);
         if (cap > 0) return cap;
         if (pass) {

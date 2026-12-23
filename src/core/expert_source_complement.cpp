@@ -319,7 +319,21 @@ bool FileExpertSource::plan_cache_complement(
             err = "FileExpertSource: cannot determine available RAM for the resident-memory safety check";
             return false;
         }
-        budget = std::min(synthesized_budget ? budget_room : ram_tier_room(hm, ram_res, pin, extra_headroom), lend_cap);
+        // beside a RAM budget the gate is the budget's remaining (the copy and the lend region are resident pages,
+        // they spend the budget): the same figure the plan above was clamped to, so a second reading a few MB lower
+        // (the engine's own allocations, the file cache) cannot fail a budget the first one had clamped
+        const bool ram_budgeted = basalt::platform::ram_budget_on();
+        uint64_t plan_room = ram_tier_room(hm, ram_res, pin, extra_headroom);
+        if (ram_budgeted) {
+            bool budget_known = false;
+            const uint64_t left = basalt::platform::ram_budget(&budget_known);
+            if (!budget_known) {
+                err = "FileExpertSource: cannot read the engine's own usage for the resident-memory safety check";
+                return false;
+            }
+            plan_room = std::min(plan_room, left);
+        }
+        budget = std::min(synthesized_budget ? budget_room : plan_room, lend_cap);
         if (forced_budget) {
             // a forced --resident-budget-gib may reach into the RAM the machine has in total, not only what is free now
             const basalt::platform::HostMemory total_hm = total_host_memory(hm, physical);
