@@ -316,7 +316,18 @@ int cache_size(Context& context) {
             pf.ram_known = basalt::platform::host_available_memory(hm);
             const uint64_t ram_res = basalt::platform::ram_reserve();
             const uint64_t plan_res = basalt::core::plan_reserve(ram_res);
-            pf.pinnable = pf.ram_known ? basalt::platform::ram_usable(hm, ram_res, true) : 0;
+            // the lockable RAM the pin plan may take: with a RAM budget the budget's remaining (fail-closed), the
+            // cgroup-aware host reading otherwise - the same reading the file's other pin plans size from
+            const bool budgeted = basalt::platform::ram_budget_on();
+            bool budget_known = false;
+            const uint64_t budget_room = basalt::platform::ram_budget(&budget_known, true);
+            // fail-closed: beside a budget an unreadable own usage cannot honour the pins, so the start refuses
+            // (off-budget an unreadable host keeps the old shape: the pin plan pins everything it fits)
+            if (budgeted && !budget_known)
+                return fatal_start_error(basalt::core::vram_room_refusal("the pin plan"));
+            pf.ram_known = budgeted || pf.ram_known;
+            pf.pinnable = budgeted ? budget_room
+                                   : (pf.ram_known ? basalt::platform::ram_usable(hm, ram_res, true) : 0);
             pf.ram_reserve = plan_res > ram_res ? plan_res - ram_res : 0;
             if (o.prompt_cache > 0) {
                 uint64_t bytes = 0;
@@ -453,8 +464,13 @@ int cache_size(Context& context) {
             if (fit_mib >= kSmallReserveMib) {
                 const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
                 size_t avail_r = 0;
-                if (basalt::core::gpu_mem_info_after_reserve((size_t) r << 20, &avail_r, nullptr) != cudaSuccess)
+                if (basalt::core::vram_budget_on()) {
+                    bool known_r = false;
+                    avail_r = basalt::core::vram_room(&known_r);
+                    if (!known_r) return fatal_start_error("cannot read the budget's remaining VRAM");
+                } else if (basalt::core::gpu_mem_info_after_reserve((size_t) r << 20, &avail_r, nullptr) != cudaSuccess) {
                     return fatal_start_error("cannot read free VRAM for the smaller reserve");
+                }
                 int64_t s2 = slots_within_budget(profile_blobs,
                                                  (int64_t) avail_r - (prefill_b + draft_bind + late_b),
                                                  cache_slot_bytes);
