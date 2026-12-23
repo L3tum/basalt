@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/core/pooled_kv.hpp"
+#include <atomic>
 #include "pool_floor_room.hpp"
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
@@ -109,6 +110,9 @@ struct Context {
     std::vector<std::unique_ptr<basalt::core::PeerExperts>>& xpeers;
     engine_local::Drive& drive;
     std::vector<int32_t>& host_res;
+    /// Bumped by every write to host_res (Engine::touch_residency); the verifier's residency scans (dm_sync,
+    /// refresh_ar) skip an unchanged table between bumps.  Null leaves the scans as they were.
+    std::atomic<uint64_t>* res_gen = nullptr;
     std::function<cudaError_t(int32_t*)> res_put;
     int32_t*& d_res;
     basalt::core::TokenHits& thits;

@@ -170,6 +170,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
                 vram_evicted.emplace_back((int32_t) i, host_res[i]);
                 host_res[i] = basalt::core::kNotResident;
             }
+        touch_residency();
         res_upload();
         if (!shrunk) { release_quota_homes(); return false; }
     } else if (mapped < xcache.full_bytes() || !vram_evicted.empty()) {
@@ -238,6 +239,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             host_res[(size_t) f.pick] = f.slot;
             xcache.restore(f.pick / g.n_expert, f.pick % g.n_expert, f.slot);   // the shrink retired the cache's entry
         }
+        touch_residency();
         vram_evicted.swap(keep_out);
         res_upload();
         relend();

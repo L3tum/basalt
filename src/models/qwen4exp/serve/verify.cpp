@@ -48,6 +48,7 @@ int Engine::init_verify() {
 
     vh.d_res = thits.d_res;
     vh.h_res = host_res.empty() ? nullptr : host_res.data();
+    vh.res_gen = res_gen;
     vh.cache_base = thits.cache_base;
     vh.blob = thits.blob;
     vh.slot_off = xcache.slot_offsets();   // the device plan's pointers
@@ -108,6 +109,7 @@ int Engine::init_verify() {
                 basalt::core::VerifyHits vs;
                 vs.d_res = gs.d_res;
                 vs.h_res = host_res.empty() ? nullptr : host_res.data();
+                vs.res_gen = res_gen;
                 vs.cache_base = gs.cache.device_slot(0);
                 vs.blob = thits.blob;
                 vs.slot_off = gs.cache.slot_offsets();
@@ -146,6 +148,7 @@ int Engine::init_verify() {
             basalt::core::VerifyHits vs;
             vs.d_res = gs.d_res;
             vs.h_res = host_res.empty() ? nullptr : host_res.data();
+            vs.res_gen = res_gen;
             vs.cache_base = gs.cache.device_slot(0);
             vs.blob = thits.blob;
             vs.slot_off = gs.cache.slot_offsets();

@@ -99,6 +99,7 @@ bool Verifier::dm_init(std::string& err) {
     }
     DecMoe* d = new DecMoe;
     dm_ = d;
+    dm_res_gen_ = ~0ull;   // its mirrors start unknown: the first window scans whatever the counter says
     dm_rows_ = std::min(max_t_, rows);
     const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_rows_, K = ss_->k;
     d->rings = le_ - lb_;
@@ -315,6 +316,7 @@ void Verifier::dm_free() {
         if (h) cudaFreeHost(h);
     delete d;
     dm_ = nullptr;
+    dm_res_gen_ = ~0ull;
 }
 
 std::vector<std::string> Verifier::route_report() const {

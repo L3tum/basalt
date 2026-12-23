@@ -39,9 +39,12 @@ static cudaError_t copy_small(void* dst, const void* src, size_t bytes, cudaStre
 bool Verifier::dm_sync(std::string& err) {
     DecMoe* d = dm_;
     const size_t LE = d->shadow0.size();
+    // the table's generation: between bumps the host table is what the last successful sync mirrored whole, so
+    // CUDA0's tables need no scan (the peers keep theirs: their producers bump nothing)
+    const uint64_t rg = hits_.res_gen != nullptr ? hits_.res_gen->load(std::memory_order_acquire) : ~0ull;
+    const bool settled = hits_.res_gen != nullptr && rg == dm_res_gen_;
     auto span = [&](const int32_t* now, std::vector<int32_t>& sh, size_t& a, size_t& b) {
         a = LE; b = 0;
-        if (std::memcmp(now, sh.data(), LE * 4) == 0) return false;
         for (size_t i = 0; i < LE; ++i)
             if (now[i] != sh[i]) { if (a == LE) a = i; b = i + 1; }
         if (a < b) std::memcpy(sh.data() + a, now + a, (b - a) * 4);
@@ -65,7 +68,7 @@ bool Verifier::dm_sync(std::string& err) {
     std::vector<uint32_t>& ch = d->put_i;
     // A few changed entries (a swap round's): the table-put kernel writes them from its launch arguments on the
     // window's stream, in place of copies of the span between the first and the last.
-    const bool moved0 = std::memcmp(hits_.h_res, d->shadow0.data(), LE * 4) != 0;
+    const bool moved0 = !settled && std::memcmp(hits_.h_res, d->shadow0.data(), LE * 4) != 0;
     bool put0 = false;
     if (moved0) {
         basalt::kernels::DmTablePut rp, tp;
@@ -198,6 +201,8 @@ bool Verifier::dm_sync(std::string& err) {
             }
         }
     }
+    // the mirror and the device's tables hold this generation's table (a failure above returns before here)
+    dm_res_gen_ = hits_.res_gen != nullptr ? rg : ~0ull;
     return true;
 }
 

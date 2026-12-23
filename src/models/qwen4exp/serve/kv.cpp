@@ -258,6 +258,7 @@ bool Engine::move_routed_below(int64_t first, const char* why, std::string& e,
             ++moved;
         }
     }
+    if (moved > 0) touch_residency();
     if (moved > 0 && cudaStreamSynchronize(adapt_stream) != cudaSuccess) {
         e = std::string("moving experts out of the cache's tail: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -438,6 +439,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
     // a failure publishes nothing: host_res and the eviction list stay as they were, and the next regrow (the cache is
     // grown by then, `owed` above) refills the same slots
     if (!regrow_refill(*sd.evicted, host_res, live, choose, queue, sync, refilled, e)) return false;
+    if (!refilled.empty()) touch_residency();   // the refilled rows are in the host table
     if (live == before && refilled.empty()) return true;   // nothing mapped, nothing refilled: no table moved
     // the copies are in: the cache's own table names the refilled experts again (the shrink retired their entries)
     for (const RegrowFill& f : refilled) xc.restore(f.pick / g.n_expert, f.pick % g.n_expert, f.slot);
@@ -744,6 +746,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
                 host_res[i] = basalt::core::kNotResident;
                 off.push_back((int32_t) i);
             }
+        if (!off.empty()) touch_residency();
         {   // res_upload() and relend() work on CUDA0
             const basalt::core::OnDevice on0(home_dev());
             res_upload();
@@ -883,6 +886,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
             host_res[i] = basalt::core::kNotResident;
             off.push_back((int32_t) i);
         }
+    if (!off.empty()) touch_residency();
     {   // res_upload() and relend() work on CUDA0
         const basalt::core::OnDevice on0(home_dev());
         res_upload();

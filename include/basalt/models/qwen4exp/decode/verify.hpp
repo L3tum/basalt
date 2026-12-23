@@ -62,6 +62,9 @@ using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, i
 struct VerifyHits {
     const int32_t* d_res = nullptr;      ///< device [n_layers * n_expert] slot or -1
     const int32_t* h_res = nullptr;      ///< host [n_layers * n_expert] slot or -1 (when all >= 0 in stage: zero-doorbell)
+    ///< Bumped every time a byte of `h_res` changes (the residency producers', null: no counter).  dm_sync and
+    /// refresh_ar skip the table between bumps: the mirror they hold is what a full scan last established.
+    const std::atomic<uint64_t>* res_gen = nullptr;
     const uint8_t* cache_base = nullptr; ///< slot 0 of the VRAM expert arena
     const uint64_t* slot_off = nullptr;   // host per-slot offsets when slots differ in size (null: slot * blob)
     int64_t n_slots = 0;   // how many (for the device copy)
@@ -670,6 +673,11 @@ private:
     /// (tail_on).  refresh_ar() reads the host table before each window; false with `err` when the last commit could
     /// not be settled before the windows change graphs (settle_commit).
     bool ar_off_ = false;
+    /// The table generations dm_sync and refresh_ar last took a full reading at (VerifyHits::res_gen): a window
+    /// whose bump count matches has an unchanged table and an in-hand mirror.  ~0: nothing cached (no counter,
+    /// the first windows, or a scan whose upload or put failed -- mirror_unknown leaves the mirror unknown).
+    uint64_t dm_res_gen_ = ~0ull;
+    uint64_t ar_res_gen_ = ~0ull;
     bool ar_forced_ = false;   ///< --force-zero-doorbell: all_resident_ whatever the residency table says
     bool ar_on() const { return (all_resident_ && !ar_off_) || (g_ != nullptr && g_->dense()); }   // (a dense model has no experts to plan: its windows ring no layer)
     bool refresh_ar(std::string& err);

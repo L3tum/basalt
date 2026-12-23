@@ -68,6 +68,7 @@ int decode(Context& context) {
         basalt::core::VerifyHits vh;
         vh.d_res = thits.d_res;
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
+        vh.res_gen = context.res_gen;
         vh.cache_base = thits.cache_base;
         vh.blob = thits.blob;
         vh.slot_off = xcache.slot_offsets();   // the device plan's pointers
@@ -122,6 +123,7 @@ int decode(Context& context) {
                 host_res[(size_t) i] = slot;
                 srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed
             }
+            context.touch_residency();
             pending.clear();
             if (d_res != nullptr)
                 res_put(d_res);
@@ -210,6 +212,7 @@ int decode(Context& context) {
                     return false;
                 }
                 host_res[out] = basalt::core::kNotResident;   // evicted now: the CPU computes it meanwhile
+                context.touch_residency();
                 srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
                 pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
             }

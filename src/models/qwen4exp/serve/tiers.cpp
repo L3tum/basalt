@@ -171,6 +171,7 @@ void Engine::apply_pending(bool wait, bool exchanges) {
         host_res[(size_t) i] = slot;
         srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);   // in VRAM now: RAM not needed
     }
+    touch_residency();
     for (const auto& [l, e] : pending_spare) src.spare_release(l, e);
     pending_spare.clear();
     pending.clear();
@@ -307,6 +308,7 @@ bool Engine::adapt() {
         if (gs) gs->adapt_live = true;
         else main_live = true;
         host_res[out] = basalt::core::kNotResident;   // evicted now: the CPU computes it meanwhile
+        touch_residency();
         srcp->prefetch(s.layer, s.out);   // a file-backed arena released its pages: read them back ahead
         pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
         if (peer.valid() && peer.has(s.layer, s.in)) promoted.push_back({s.layer, s.in, s.out});
@@ -496,6 +498,7 @@ bool Engine::xq_advance(bool wait) {
             }
             host_res[(size_t) x.lout * g.n_expert + x.out] = basalt::core::kNotResident;
         }
+        touch_residency();   // the rows marked evicted above: the presync reads the table through its generation
         {   // the residency uploads go ahead of the incoming copies in the copy queue
             std::string perr;
             if (!ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
@@ -604,6 +607,7 @@ bool Engine::xq_advance(bool wait) {
         if (nowait) xq_released.emplace_back(x.layer, x.in);
         else srcp->release(x.layer, x.in);
     }
+    touch_residency();
     if (nowait) {
         std::string perr;
         if (!ver.landed_need(xq_no, perr)) {

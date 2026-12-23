@@ -1,6 +1,7 @@
 #pragma once
 
 #include "basalt/core/loader.hpp"
+#include <atomic>
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -125,6 +126,11 @@ struct Context {
     int64_t* tok = nullptr;
     basalt::core::TokenGraph* tgraph = nullptr;
     std::vector<int32_t>* host_res = nullptr;
+    /// Bumped by every write to *host_res (load::Context::touch_residency); the verifier's residency scans skip an
+    /// unchanged table between bumps.  Null (a context without the counter) leaves the scans as they were.
+    std::atomic<uint64_t>* res_gen = nullptr;
+    /// one more write to *host_res landed (called after the write, before any window reads the table again)
+    void touch_residency() const { if (res_gen != nullptr) res_gen->fetch_add(1, std::memory_order_relaxed); }
     std::function<cudaError_t(int32_t *)> res_put;
     int32_t ** d_res = nullptr;
     basalt::core::TokenHits* thits = nullptr;

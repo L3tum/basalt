@@ -151,6 +151,7 @@ int dispatch(Context& context) {
     if (o.serve) {
         // read before the declaration below: inside its initializer `context` names the serve context itself
         const uint64_t window_arena_planned = context.window_arena_planned;
+        auto* const load_res_gen = context.res_gen;   // (the declaration below shadows `context`)
         basalt::models::qwen4exp::serve::Context context{
             .o = o,
             .ppl_base = ppl_base,
@@ -207,6 +208,7 @@ int dispatch(Context& context) {
             .xpeers = xpeers,
             .drive = drive,
             .host_res = host_res,
+            .res_gen = load_res_gen,
             .res_put = res_put,
             .d_res = d_res,
             .thits = thits,

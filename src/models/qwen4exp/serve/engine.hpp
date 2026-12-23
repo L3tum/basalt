@@ -156,6 +156,8 @@ class Engine final : private Context {
 public:
     explicit Engine(Context& context) : Context(context) {}
     ~Engine();
+    /// one more write to host_res landed: the verifier's residency scans skip an unchanged table between bumps
+    void touch_residency() const { if (res_gen != nullptr) res_gen->fetch_add(1, std::memory_order_relaxed); }
     /// The draft-length rule's bins: those of the drafter the pack carries (the block drafter in place of the MTP).
     basalt::core::DraftCumTable draft_table() const {
         return (df_on || dm_on) ? basalt::core::DraftCumTable::Dflash2 : basalt::core::DraftCumTable::Mtp;

@@ -15,15 +15,23 @@ using namespace verify_detail;
 // commit's form with its graphs, so the last commit is settled in the old form first.
 bool Verifier::refresh_ar(std::string& err) {
     if (!all_resident_ || ar_forced_ || hits_.h_res == nullptr || g_ == nullptr) return true;
+    // the table's generation: between bumps every producer's write is in the last scan's reading, and the form
+    // decided then still holds (a stage's [lb_, le_) never moves once its windows run)
+    const uint64_t rg = hits_.res_gen != nullptr ? hits_.res_gen->load(std::memory_order_acquire) : ~0ull;
+    if (hits_.res_gen != nullptr && rg == ar_res_gen_) return true;
     const int64_t ne = g_->n_expert;
     const int32_t* r = hits_.h_res + lb_ * ne;
     const int64_t n = (le_ < 0 ? g_->n_layers : le_) * ne - lb_ * ne;
     int32_t lo = 0;
     for (int64_t i = 0; i < n; ++i) lo = std::min(lo, r[i]);
     const bool off = lo < 0;
-    if (off == ar_off_) return true;
-    if (dm_ != nullptr && !settle_commit(err)) return false;
+    if (off == ar_off_) {
+        ar_res_gen_ = hits_.res_gen != nullptr ? rg : ~0ull;
+        return true;
+    }
+    if (dm_ != nullptr && !settle_commit(err)) return false;   // the form cannot change yet: the next window tries again
     ar_off_ = off;
+    ar_res_gen_ = hits_.res_gen != nullptr ? rg : ~0ull;
     basalt::log::info("basalt verify", "layers [%lld, %lld) %s", (long long) lb_,
                  (long long) (le_ < 0 ? g_->n_layers : le_),
                  !off ? "are 100% VRAM resident again: the zero-doorbell graph"

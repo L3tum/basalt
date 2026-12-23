@@ -322,6 +322,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
                 host_res[i] = basalt::core::kNotResident;
             }
         }
+    if (!p.lent.empty()) touch_residency();   // the verifier's scans read the table through its generation
     res_upload();
     std::string eerr;
     if (!vis_enc.attach(p.cache->device_slot(first), part_bytes(p, first), (int) tokens, eerr)) {
@@ -351,6 +352,7 @@ void Engine::vis_detach() {
         }
         host_res[(size_t) i] = slot;
     }
+    touch_residency();
     if (!p.lent.empty() && !p.cache->sync_queued(e)) {
         basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
         return;

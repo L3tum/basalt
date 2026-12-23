@@ -573,6 +573,7 @@ private:
     std::vector<int32_t> xpend_;    ///< tokens waiting for a context row
     std::vector<int32_t> xlist_;    ///< the tokens of the used context rows
     int32_t* dxids_ = nullptr;      ///< staging for a fill (n_xcap_ ids)
+    int32_t* hxlist_ = nullptr, *mxlist_ = nullptr;   ///< mapped staging for the masked context rows' re-fill
     void ctx_note(int64_t t);
     void ctx_flush(cudaStream_t cs);
     void* top_scratch_ = nullptr;   ///< the head's fused argmax partials

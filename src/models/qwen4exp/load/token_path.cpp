@@ -238,6 +238,9 @@ int token_path(Context& context) {
     // With a PROFILE-filled cache the residency is static, so the hit decision moves onto the device and the token
     // graph keeps it.  (A cache filled on demand still needs the per-layer host path.)
     std::vector<int32_t> host_res;
+    // Bumped by every write to host_res (below and in prefill/decode): the verifier's dm_sync and refresh_ar skip
+    // an unchanged table between bumps.  The serving thread and the window threads share it: relaxed, 64 bits.
+    std::atomic<uint64_t> res_gen{0};
     // The residency table is read by kernels on non-blocking streams, which do not order against the legacy stream a
     // plain pageable copy runs on, and such a copy can return before its data lands: the mirror uploads each table
     // from pinned staging on a stream that carries nothing else, waits for its own copy, and sends only the entries
@@ -260,6 +263,7 @@ int token_path(Context& context) {
                 host_res[(size_t) (l * g.n_expert + e)] = slot;
                 if (slot != basalt::core::kNotResident) ++resident;
             }
+        ++res_gen;   // the fill is in the table (no verifier reads it before this point, the counter starts at 0)
         if (cudaMalloc((void**) &d_res, host_res.size() * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc((void**) &d_hit_count, sizeof(int32_t)) != cudaSuccess ||
             res_put(d_res) != cudaSuccess) {
@@ -341,6 +345,7 @@ int token_path(Context& context) {
     context.tok = &tok;
     context.tgraph = &tgraph;
     context.host_res = &host_res;
+    context.res_gen = &res_gen;
     context.res_put = res_put;
     context.d_res = &d_res;
     context.thits = &thits;

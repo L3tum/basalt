@@ -386,10 +386,22 @@ bool MtpDrafter::chain_on_steps(const SlotDraft& d, int i, int j, int cap, int t
         return false;
     }
     // the step graphs' inputs: the hidden branch of the carried residual (what the previous step's fork computes),
-    // the previous draft, the step row, the records of each step's cell
+    // the previous draft, the step row, the records of each step's cell.  The draft and the step row's zero take the
+    // words the pass's mapped staging reserves past the picks, copied in one launch that stays queued (slots_publish
+    // stages the round's last pick the same way; a four-byte copy from the caller's array is a synchronous driver
+    // bounce and syncing after it drains the stream): the previous step's pick, not the stream, ends the write --
+    // the copy that last read these words ran before that pick's kernel, and this one cannot start before its
+    // launch.  cs_busy_ makes the next entry wait for them, and the session's idle() before the window commits.
     record_hidden(pb_.carry + (size_t) i * HCN, 1, xq2_, cs_);
-    if (cudaMemcpyAsync(tok_, &dr[j - 1], 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-        cudaMemsetAsync(row_ + 1, 0, 4, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
+    if (h_pout_ != nullptr) {
+        int32_t* stage = h_pout_ + 2 * kPassSlots;
+        stage[0] = dr[j - 1];
+        stage[1] = 0;
+        const basalt::kernels::MtpStageSeg seg[2] = {{tok_, stage, 1}, {row_ + 1, stage + 1, 1}};
+        basalt::kernels::mtp_stage(seg, 2, nullptr, nullptr, 0, cs_);
+        cs_busy_ = true;
+    } else if (cudaMemcpyAsync(tok_, &dr[j - 1], 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+               cudaMemsetAsync(row_ + 1, 0, 4, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = "mtp: staging a chain's step failed";
         return false;
     }
@@ -429,11 +441,24 @@ bool MtpDrafter::chain_on_steps(const SlotDraft& d, int i, int j, int cap, int t
         pr[k] = ((volatile float*) h_prob_)[k];
         nd = k + 1;
     }
-    if (unfill && (cudaMemcpyAsync(dvocab_ + xbase_ + lim, xlist_.data() + lim, (size_t) (n_xused_ - lim) * 4,
+    // the rows filled again: staged in the mapped mirror and queued behind the chain, whose head reads are the
+    // mask's only audience (the re-fill runs after every queued graph, and the mask of a later chain after it).
+    // xlist_ is next rewritten past the drafter's next stream wait -- draft_slots' or draft_seq's entry on cs_busy_,
+    // or the session's idle() -- so nothing reads the staging or the list before the copy does; without the
+    // mirror the copy and its wait stay where they were
+    if (unfill) {
+        const int64_t n = n_xused_ - lim;
+        if (hxlist_ != nullptr) {
+            std::memcpy(hxlist_, xlist_.data() + lim, (size_t) n * 4);
+            const basalt::kernels::MtpStageSeg fill = {dvocab_ + xbase_ + lim, mxlist_, (int) n};
+            basalt::kernels::mtp_stage(&fill, 1, nullptr, nullptr, 0, cs_);
+            cs_busy_ = true;
+        } else if (cudaMemcpyAsync(dvocab_ + xbase_ + lim, xlist_.data() + lim, (size_t) n * 4,
                                    cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
-                   cudaStreamSynchronize(cs_) != cudaSuccess)) {
-        err = "mtp: filling the later context rows again failed";
-        return false;
+                   cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = "mtp: filling the later context rows again failed";
+            return false;
+        }
     }
     return true;
 }

@@ -546,6 +546,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // wait_flag_ge spins, PCIe empty launches, or moe_hit_add copies.
     all_resident_ = false;
     ar_off_ = false;
+    ar_res_gen_ = ~0ull;   // the scans start over on the table this init mirrors
+    dm_res_gen_ = ~0ull;
     if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     if (hits.h_res != nullptr && hits.d_res != nullptr && hits.cache_base != nullptr) {
         {
