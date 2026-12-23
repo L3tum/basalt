@@ -68,6 +68,8 @@ bool SessionRuntime::reserve_checkpoints() {
         ? basalt::platform::effective_ram_reserve(hm, reserve_ram, true) : reserve_ram;
     const uint64_t free_ram = have_hm && !basalt::platform::ram_budget_on()
         ? hm.pinnable : (known ? budget + eff_reserve : 0);
+    // budget mode: the figure is the budget's remaining, not the machine's free RAM
+    const char* room_words = basalt::platform::ram_budget_on() ? "MiB left in the budget" : "MiB of host RAM free";
     const uint64_t headroom = basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::kBounceBytes;
     size_t pool = asked;
     if (known) {
@@ -79,10 +81,10 @@ bool SessionRuntime::reserve_checkpoints() {
     }
     size_t pinned = 0;
     if (pool < 2) {
-        basalt::log::warn("basalt serve", "checkpoint pool off: %llu MiB of host RAM free, %.1f MiB per "
+        basalt::log::warn("basalt serve", "checkpoint pool off: %llu %s, %.1f MiB per "
                            "checkpoint, %llu MiB kept by --ram-reserve-mib, --checkpoint-pool-mib %lld fits "
                            "fewer than two with the load's headroom%s",
-                           (unsigned long long) (free_ram >> 20), (double) bytes / 1048576.0,
+                           (unsigned long long) (free_ram >> 20), room_words, (double) bytes / 1048576.0,
                            (unsigned long long) (eff_reserve >> 20), (long long) o.checkpoint_pool_mib,
                            hm.commit_short() ? basalt::platform::commit_headroom_note().c_str() : "");
         check_pool = 0;
@@ -118,9 +120,9 @@ bool SessionRuntime::reserve_checkpoints() {
     // A reserve failure above is handled by its own path; this stops the load only for a fault still pending on the device.
     if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
         basalt::log::error("basalt serve", "startup: the GPU reported %s after the checkpoint pool "
-                           "(%llu MiB page-locked, %llu MiB of host RAM free)",
+                           "(%llu MiB page-locked, %llu %s)",
                            cudaGetErrorString(e), (unsigned long long) (pinned >> 20),
-                           (unsigned long long) (free_ram >> 20));
+                           (unsigned long long) (free_ram >> 20), room_words);
         return false;
     }
     return true;

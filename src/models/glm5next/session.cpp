@@ -12,7 +12,6 @@
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/core/device_copy.hpp"          // device_copy, a parked conversation's cells
-#include "basalt/core/gpu_mem_info.hpp"         // gpu_mem_info, the card room a window is sized from
 #include "basalt/core/vram_budget.hpp"           // vram_room, the budget's remaining when --vram-budget-mib is on
 #include "basalt/core/conversation_cache.hpp"   // ConversationKv, what a parked conversation keeps by position
 #include "basalt/core/checkpoint_regions.hpp"   // RunningState
@@ -139,17 +138,24 @@ int GlmSession::window_cap() {
     const uint64_t one = window_cost(g, context_, 1);
     for (int pass = 0;; ++pass) {
         // the room a window is sized from: the budget's remaining when --vram-budget-mib is on (the card's free
-        // VRAM beside the budget is not the constraint then), the card's free VRAM otherwise.  An unreadable
-        // reading leaves the cap unbounded, as the failed gpu_mem_info did before.
+        // VRAM beside the budget is not the constraint then), the card's free VRAM otherwise.  A budget whose reading
+        // cannot be read cannot be honoured, so it admits no window at all (fail-closed); without a budget an
+        // unreadable card reading leaves the cap unbounded, as the failed gpu_mem_info reading did before the budget.
         bool budget_known = false;
         const uint64_t room = basalt::core::vram_room(&budget_known);
-        if (!budget_known) return std::numeric_limits<int>::max();
+        if (!budget_known) {
+            // a budget whose reading cannot be taken cannot be honoured: no window (the refusal below points at
+            // this line, which would otherwise not exist)
+            if (basalt::core::vram_budget_on())
+                basalt::log::warn("basalt glm5next", "%s", basalt::core::vram_room_refusal("glm5next").c_str());
+            return basalt::core::vram_budget_on() ? 0 : std::numeric_limits<int>::max();
+        }
         const uint64_t free_bytes = room + scratch;
         const int cap = fit_window(g, context_, free_bytes > own ? free_bytes - own : 0);
         if (cap > 0) return cap;
         if (pass) {
             basalt::log::warn("basalt glm5next session",
-                              "no window fits: %.0f MiB free, the pass still takes %.0f MiB outside a window and a "
+                              "no window fits: %.0f MiB of room, the pass takes %.0f MiB outside a window and a "
                               "token's window costs %.0f MiB",
                               free_bytes / 1048576.0, own / 1048576.0, one / 1048576.0);
             return 0;

@@ -54,5 +54,10 @@ int main() {
     CHECK(!tp_ram_fits(36 * mib, 0, staging - 1, staging, reserve, err));
     CHECK(!tp_ram_fits(36 * mib, 0, staging + 1, staging, reserve, err));
     CHECK(tp_ram_fits(36 * mib, 0, basalt::core::plan_reserve(reserve) + 37 * mib, 0, reserve, err));
+    // the sweep's budget-path call hands the pin figure in with reserve 0: the budget's remaining already holds the
+    // reserve as its margin, so no plan_reserve sits on top; a nonzero reserve there would need plan_reserve more.
+    const uint64_t pin_room = staging + basalt::core::pin_tracking_bytes(staging) + 37 * mib;
+    CHECK(tp_ram_fits(36 * mib, 0, pin_room, staging, 0, err) &&
+          !tp_ram_fits(36 * mib, 0, pin_room, staging, reserve, err));
     std::puts("tensor expert limits OK");
 }

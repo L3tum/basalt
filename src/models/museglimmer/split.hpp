@@ -60,12 +60,17 @@ inline bool split_auto_cut(const model::GpuCards& gpus) {
            !gpus.diag_same;
 }
 
-/// Lowers `cards.cards[card].free` so the next cut frees at least `shortfall` bytes relative to `cut.need[card]`.
+/// Lowers `cards[card].free` so the next cut frees at least `shortfall` bytes over `cut.need[card]`. `miss_free` is
+/// what the failed fit read as that card's free bytes (0: not known, keep the seed). The card's own reading is
+/// the room the cut really had, since the weights the cut put there are gone from it by then: seeding from the
+/// recorded free instead descends only partway per round and pays a weight reload for each. Never raises the seed.
 /// Returns false when no tightening is possible.
-inline bool tighten_split_cards(model::GpuCards& cards, const model::SplitCut& cut, uint64_t reserve, int card, uint64_t shortfall) {
+inline bool tighten_split_cards(model::GpuCards& cards, const model::SplitCut& cut, uint64_t reserve, int card,
+                                uint64_t shortfall, uint64_t miss_free = 0) {
     if (card < 0 || (size_t) card >= cards.cards.size() || (size_t) card >= cut.need.size() || shortfall == 0) return false;
     const uint64_t keep = card == 0 ? reserve : kSplitMargin;
-    const uint64_t old_free = cards.cards[(size_t) card].free;
+    const uint64_t seed = cards.cards[(size_t) card].free;
+    const uint64_t old_free = miss_free > 0 && miss_free < seed ? miss_free : seed;
     const uint64_t old_room = old_free > keep ? old_free - keep : 0;
     const uint64_t planned = std::min(cut.need[(size_t) card], old_room);
     const uint64_t new_room = planned > shortfall ? planned - shortfall : 0;

@@ -591,9 +591,11 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
     if (lend_keep_ == 0) lend_keep_ = std::max<uint64_t>(room0, 1);
     const uint64_t clamp = image_lend_clamp(spare_ != 0, elastic_keep());
     const uint64_t want = bytes + image_lend_keep(held_free(clamp), room0, clamp);
-    // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise
-    uint64_t free_b = basalt::core::vram_room();
-    if (has_spill_ && room0 < want && promoted() > 0) {
+    // the budget's remaining when budgeted, this card's free VRAM (host truth) otherwise.  An unreadable reading
+    // lends nothing (fail-closed): the encoder is refused below before any expert range is copied off the card
+    bool room_known = false;
+    uint64_t free_b = basalt::core::vram_room(&room_known);
+    if (room_known && has_spill_ && room0 < want && promoted() > 0) {
         const int64_t before = promoted();
         const int64_t before_total = card_copies();
         uint64_t freed = 0;
@@ -605,9 +607,9 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
             err = "the expert copies could not go back to RAM for the image encoder";
             return false;
         }
-        free_b = basalt::core::vram_room();
+        free_b = basalt::core::vram_room(&room_known);
     }
-    for (size_t i = ranges_.size(); i-- > 0 && free_b < want;) {
+    for (size_t i = ranges_.size(); i-- > 0 && room_known && free_b < want;) {
         Range& r = ranges_[i];
         if (!r.handle) continue;
         std::unique_ptr<uint8_t[]> keep(new (std::nothrow) uint8_t[r.own]);
@@ -621,10 +623,10 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
         }
         r.handle = 0;
         lent_ranges_.push_back({i, std::move(keep)});
-        free_b = basalt::core::vram_room();
+        free_b = basalt::core::vram_room(&room_known);   // a reading that goes unreadable stops the lend where it is
     }
     lend_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    if (free_b >= want) return true;
+    if (room_known && free_b >= want) return true;   // an unreadable reading has 0 room and never passes the gate
     refill();
     if (err.empty())
         err = "no device memory for the image encoder (" + std::to_string((unsigned long long) (bytes >> 20)) +

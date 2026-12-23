@@ -10,6 +10,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/progress.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/deepseek41/prefill.hpp"
@@ -344,9 +345,18 @@ public:
                                        std::max(kSplitShareHeadroom, floor_c[c]);
             uint64_t free_p = 0, free_m = 0, tot = 0;
             std::string why;
-            if (!core::device_memory(dev_[p], free_p, tot, why) || !core::device_memory(dev_[c], free_m, tot, why) ||
-                free_m < need_main)
-                return false;
+            // the peer card is not the card --vram-budget-mib covers, so the share's peer side keeps device_memory's
+            // host-truth reading, the one it planned against before the budget existed
+            if (!core::device_memory(dev_[p], free_p, tot, why)) return false;
+            // the main card's reading is the budget's remaining when budgeted, this card's free VRAM (host truth)
+            // otherwise; an unreadable reading leaves the card no room, so the share is not opened (fail closed, as a
+            // failed device_memory reading was: the prompt runs on this card without the split share)
+            bool main_known = false;
+            {
+                const core::OnDevice here(dev_[c]);
+                free_m = core::vram_room(&main_known);
+            }
+            if (!main_known || free_m < need_main) return false;
             const int min_sb = std::min(bufs, 2);
             const prefill::PeerShare::Dims d0 = make_dims(lexp, lrows, bufs, 0), d1 = make_dims(lexp, lrows, bufs, 1);
             const uint64_t per_sb = prefill::PeerShare::peer_bytes(d1) - prefill::PeerShare::peer_bytes(d0);

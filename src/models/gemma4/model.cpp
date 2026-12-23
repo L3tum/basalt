@@ -486,7 +486,10 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     // the context: what the weights leave, less the card's spare
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
-    const uint64_t free_b = basalt::core::vram_room();   // the budget's remaining when budgeted, host-truth otherwise
+    // the budget's remaining when budgeted, host truth otherwise; unreadable refuses the start (fail-closed)
+    bool vram_known = false;
+    const uint64_t free_b = basalt::core::vram_room(&vram_known);
+    if (!vram_known) return fail(basalt::core::vram_room_refusal("gemma4"));
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kGemma4Reserve.mib, 0);
     program::log_vram_reserve("basalt gemma4", reserve);
     const uint64_t asked = (uint64_t) reserve.mib * kMiB;

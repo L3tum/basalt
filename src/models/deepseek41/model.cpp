@@ -540,8 +540,14 @@ model::SplitSpec DsModel::split_spec(const model::GpuCards& c) const {
     for (const model::GpuCards::Card& card : c.cards) {
         core::OnDevice here(card.device);
         // the primary card's reading is the budget's remaining when budgeted, the card's own free VRAM (host truth)
-        // otherwise; 0 when the reading fails, as before
-        const uint64_t r = basalt::core::vram_room();
+        // otherwise.  An unreadable reading leaves that card no room: the fail-closed value the cut is chosen against
+        // (split_place's snap refuses a card that holds more than its room, and resolve_context and plan's card_free
+        // refuse the start on the same reading).  The spec carries no error of its own, so the fault is named here.
+        bool vram_known = false;
+        const uint64_t r = core::vram_room(&vram_known);
+        if (!vram_known)
+            basalt::log::warn("basalt deepseek41", "layer split: CUDA%d: %s", card.device,
+                              core::vram_room_refusal("deepseek41").c_str());
         split_room_.push_back(r);
         room_total += r;
     }

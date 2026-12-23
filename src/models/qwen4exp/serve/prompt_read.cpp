@@ -1,7 +1,6 @@
 // src/models/qwen4exp/serve/prompt_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
 #include "basalt/core/device_copy.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vram_budget.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -415,7 +414,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             const basalt::core::OnDevice on_own(p.dev);
             // the exact bytes of this chunk's layout at the ring depth set above (`part_slots` rounds them to slots)
             const uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
-            size_t free_b = 0, total_b = 0;        // the free memory the fit test read; 0 when it did not read it
+            uint64_t free_b = 0;                    // the room the fit test read; 0 when it did not read it
             bool mem_read = false;
             const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20;
             // the headroom the slots' cells and any other allocation need while the read runs
@@ -425,9 +424,11 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             if (p.own != nullptr && p.own_bytes < need) free_own(p);
             if (p.own_bytes < need) {
                 void* ptr = nullptr;
-                mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+                // the budget's remaining when budgeted, host-truth otherwise; an unreadable reading keeps the
+                // lending path below, the one that takes no new allocation
+                free_b = basalt::core::vram_room(&mem_read);
                 if (!mem_read) (void) cudaGetLastError();   // a refused read of the free memory: this code's own error
-                const bool room = mem_read && own_buffers_fit((uint64_t) free_b, own_floor, need);
+                const bool room = mem_read && own_buffers_fit(free_b, own_floor, need);
                 bool kept = false;
                 if (room) {
                     kept = cudaMalloc(&ptr, (size_t) need) == cudaSuccess;
@@ -469,11 +470,13 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                 }
             }
             // the card has no room for the buffers, or their layout did not bind: the read lends cache slots below
-            // the line below carries the sizes: a refused read of the free memory shows 0.00 and must leave no error
-            if (!mem_read && basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
+            // the line below carries the sizes, on the fit test's own scale: a refused reading shows 0.00 and
+            // must leave no error
+            if (!mem_read) free_b = basalt::core::vram_room(&mem_read);
+            if (!mem_read) (void) cudaGetLastError();
             basalt::log::info("basalt batch", "a read lends cache slots for a part of "
-                                 "%lld tokens (chunk %lld): its buffers need %.2f GiB, %.2f GiB is free and %.2f GiB "
-                                 "of it stays free",
+                                 "%lld tokens (chunk %lld): its buffers need %.2f GiB, %.2f GiB of room and %.2f "
+                                 "GiB of it stays free (the budget's remaining when --vram-budget-mib is on)",
                               (long long) tokens, (long long) want, (double) need / 1073741824.0,
                               (double) free_b / 1073741824.0, (double) own_floor / 1073741824.0);
         }

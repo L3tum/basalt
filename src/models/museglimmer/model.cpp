@@ -340,6 +340,19 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
         split_want_ = want;
         split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0);
+        // The main card is the budgeted card, so the cut's room for it is the budget's remaining, not the free
+        // VRAM the card survey recorded: its layers, cells, the reserve and the sessions' part all come out of the
+        // budget. A seed of host truth lets attempt 1 place weight bytes past the budget before split_fit first
+        // reads it, and with gpu-share or a --diag cut (no retry) it refuses a start a budget-seeded cut fits. A
+        // later card is not covered by the budget and keeps host truth. An unreadable reading cannot seed the
+        // cut: beside a budget that refuses the start here (a seed of host truth would plan past the budget, a
+        // seed of nothing would refuse later with a misleading cut error); off the budget the survey's figure
+        // stands and split_fit's live reading still gates the fit. Fail-closed: never plan past the budget.
+        bool room_known = false;
+        const uint64_t room0 = core::vram_room(&room_known);
+        if (core::vram_budget_on() && !room_known)
+            return {model::Status::Error, core::vram_room_refusal("the split's budget seed")};
+        if (room_known) split_cards.cards[0].free = std::min(split_cards.cards[0].free, room0);
         if (!split_open(split_cards, err)) return {model::Status::Error, err};
     }
     desc_.arch = "museglimmer";
@@ -491,7 +504,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             }
             if (!can_retry || miss.shortfall() == 0 || attempt + 1 >= g.n_layers) return fit;
             const model::SplitCut prev = split_placement();
-            if (!tighten_split_cards(split_cards, prev, asked, miss.card, miss.shortfall())) return fit;
+            if (!tighten_split_cards(split_cards, prev, asked, miss.card, miss.shortfall(), miss.free)) return fit;
             release_dev_from(dev_mark);
             std::string retry_err;
             if (!split_open(split_cards, retry_err) || split_placement().first == prev.first) return fit;

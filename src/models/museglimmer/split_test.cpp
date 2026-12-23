@@ -355,7 +355,35 @@ int main() {
             halted = true;
         }
         check(halted, "auto-split retry terminates cleanly when no feasible cut exists");
+        // The fit's measured free seeds the descent: it can only lower the recorded seed, a miss below the keep
+        // refuses at once instead of paying a weight reload, and the default keeps the old seed-only shape.
+        {
+            basalt::model::GpuCards miss_cards = g2;
+            miss_cards.cards[0].free = reserve + mf + 40 * layer_alloc_w;
+            miss_cards.cards[1].free = kSplitMargin + cf + 20 * layer_alloc_w;
+            const uint64_t seed0 = miss_cards.cards[0].free;
+            const auto tight = tighten_split_cards(miss_cards, cut_nv, reserve, 0, 8 * layer_alloc_w,
+                                                   reserve + mf + 30 * layer_alloc_w);
+            check(tight && miss_cards.cards[0].free < seed0 &&
+                      miss_cards.cards[0].free <= reserve + mf + 30 * layer_alloc_w,
+                  "the recorded free seeds the tighten: never above it, strictly below the seed");
+            const uint64_t after1 = miss_cards.cards[0].free;
+            check(!tighten_split_cards(miss_cards, cut_nv, reserve, 0, 8 * layer_alloc_w, after1 - 1) ||
+                      miss_cards.cards[0].free < after1,
+                  "a lower recorded free tightens again, never upward");
+            basalt::model::GpuCards low_cards = g2;
+            low_cards.cards[0].free = reserve + mf + 40 * layer_alloc_w;
+            check(!tighten_split_cards(low_cards, cut_nv, reserve, 0, 8 * layer_alloc_w, reserve),
+                      "a miss that leaves nothing above the keep refuses instead of reloading the weights");
+            basalt::model::GpuCards plain_cards = g2;
+            plain_cards.cards[0].free = reserve + mf + 40 * layer_alloc_w;
+            const uint64_t plain_seed = plain_cards.cards[0].free;
+            check(tighten_split_cards(plain_cards, cut_nv, reserve, 0, 8 * layer_alloc_w),
+                  "the default (no recorded free) keeps the seed-only descent");
+            check(plain_cards.cards[0].free < plain_seed, "the seed-only descent still tightens");
+        }
     }
+
     check(cap_kv_pool_budget(10 * kGiB, 4 * kGiB) == 4 * kGiB, "cap_kv_pool_budget caps room above max_need");
     check(cap_kv_pool_budget(2 * kGiB, 4 * kGiB) == 2 * kGiB, "cap_kv_pool_budget leaves room below max_need untouched");
     check(cap_kv_pool_budget(4 * kGiB, 4 * kGiB) == 4 * kGiB, "cap_kv_pool_budget keeps equal room");

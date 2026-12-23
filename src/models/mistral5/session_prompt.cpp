@@ -244,6 +244,18 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
                                               " MiB, " + std::to_string(free_b >> 20) + " MiB free)"};
         }
+        // the encoder's room also spends the --vram-budget-mib: the lend freed card VRAM, which lowers the engine's
+        // own usage and so raises the budget's remaining -- that is why this reading comes after the settle() above.
+        bool budget_known = false;
+        const uint64_t budget_left = core::vram_room(&budget_known);
+        if (!budget_known || budget_left < room) {
+            if (!prompt_->restore_tier(stream_, err)) return {model::Status::Error, "mistral5: " + err};
+            if (!budget_known)
+                return {model::Status::Error, "mistral5: " + core::vram_room_refusal("the image encoder")};
+            return {model::Status::Error, "mistral5: no room in the VRAM budget for the image encoder (" +
+                                              std::to_string(room >> 20) + " MiB, " +
+                                              std::to_string(budget_left >> 20) + " MiB left)"};
+        }
     }
     grid = {};
     const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err);

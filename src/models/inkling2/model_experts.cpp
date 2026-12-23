@@ -588,11 +588,15 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
         if (model::Result r = s->prepare(); !r.ok()) return r;
     // the asked reserve, after the whole load (the planes converted, the drafter folded, the sessions prepared): a load
     // that leaves less than the flag asks is refused rather than served at a smaller reserve, so a --vram-reserve-mib
-    // that cannot be met is never silently served
+    // that cannot be met is never silently served.  A reading that cannot tell whether the reserve is met refuses
+    // the load as well (fail-closed): a one-shot generate never reaches settle_start's re-check, which does refuse
+    // on an unreadable reading, and this gate is the only one such a run passes through.
     if (spare_) {
         bool read_ok = false;
         const uint64_t free_b = basalt::core::vram_room(&read_ok);   // the budget's remaining when budgeted
-        if (read_ok && free_b < spare_) {
+        if (!read_ok)
+            return {model::Status::Error, basalt::core::vram_room_refusal("inkling2")};
+        if (free_b < spare_) {
             return {model::Status::Error,
                     basalt::core::refuse_settings("inkling2: --vram-reserve-mib " + std::to_string(spare_ / kMiB) +
                                                   " MiB cannot be met after loading: only " + std::to_string(free_b / kMiB) +

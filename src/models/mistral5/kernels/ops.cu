@@ -3,7 +3,7 @@
 // do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
 
-#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/gpu_mem_info.hpp"   // current_device_integrated, gdp_scan_prompt's SM gate
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
 #include <cuda_pipeline.h>

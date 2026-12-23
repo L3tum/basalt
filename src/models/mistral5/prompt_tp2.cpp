@@ -4,7 +4,10 @@
 #include "models/mistral5/prompt.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/tp_prompt_coord.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/log.hpp"
@@ -200,15 +203,25 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     for (int round = 0;; ++round) {
         const uint64_t need0 = own + 2 * (uint64_t) most0 * slot;
         const uint64_t need1 = own + 2 * (uint64_t) most1 * slot;
-        size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
+        // rank 0 is the primary card the --vram-budget-mib covers: its room is the budget's remaining when budgeted
+        // (fail-closed), the card's free VRAM otherwise.  Rank 1 is a peer card; it keeps the host-truth reading.
         bool q0 = false, q1 = false;
-        worker.run_pair([&] { q0 = cudaMemGetInfo(&free0, &tot0) == cudaSuccess; },
-                        [&] { q1 = cudaMemGetInfo(&free1, &tot1) == cudaSuccess; });
-        if (!q0 || !q1) {
+        uint64_t room0 = 0;
+        size_t free1 = 0, tot1 = 0;
+        worker.run_pair([&] {
+                            const core::OnDevice on0(0);   // rank 0's read on the right card, as its siblings do
+                            room0 = core::vram_room(&q0);
+                        },
+                        [&] { q1 = core::gpu_mem_info(&free1, &tot1) == cudaSuccess; });
+        if (!q0) {
+            err = core::vram_room_refusal("the tensor-mode prompt path");
+            return false;
+        }
+        if (!q1) {
             err = "cannot query free VRAM for tensor-mode prompt path";
             return false;
         }
-        const uint64_t avail0 = free0 > floor ? free0 - floor : 0;
+        const uint64_t avail0 = room0 > floor ? room0 - floor : 0;
         const uint64_t avail1 = free1 > floor ? free1 - floor : 0;
         if (avail0 >= need0 && avail1 >= need1) break;
         const bool lent = round < 8 && ex->lend(need0, need1, worker, /*allow_mtp=*/true);
@@ -236,21 +249,32 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     // Unified pass_cap across BOTH GPUs from minimum spare VRAM above single-pass working set.
     std::vector<int> extra_rows;
     if ((most0 > 0 || most1 > 0) && rows_ < rows) {
-        size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
-        worker.run_pair([&] { cudaMemGetInfo(&free0, &tot0); }, [&] { cudaMemGetInfo(&free1, &tot1); });
-        const uint64_t base_own = rank_work_bytes(m_, rows_, need_xln, sp) + kMargin;
-        const uint64_t need0 = floor + base_own + 2 * (uint64_t) most0 * slot;
-        const uint64_t need1 = floor + base_own + 2 * (uint64_t) most1 * slot;
-        const uint64_t sp0 = free0 > need0 ? free0 - need0 : 0;
-        const uint64_t sp1 = free1 > need1 ? free1 - need1 : 0;
-        uint64_t spare = std::min(sp0, sp1);
-        const uint64_t io_bytes = (uint64_t) 2 * rows_ * 4;
-        for (int s = 1; s < kMaxPass && (int64_t) s * rows_ < rows; ++s) {
-            const int need_r = (int) std::min<int64_t>(rows_, rows - (int64_t) s * rows_);
-            const uint64_t b = st_rows(need_r) * rbytes + io_bytes;
-            if (b > spare) break;
-            extra_rows.push_back(need_r);
-            spare -= b;
+        // rank 0 again reads its budget's remaining (fail-closed), rank 1 the peer card's free VRAM.  Either reading
+        // unreadable takes the degraded path this sizing already had for a failed read: no extra rows at all, the
+        // single-pass plan the loop above sized for.
+        bool q0 = false, q1 = false;
+        uint64_t room0 = 0;
+        size_t free1 = 0, tot1 = 0;
+        worker.run_pair([&] {
+                            const core::OnDevice on0(0);   // rank 0's read on the right card, as its siblings do
+                            room0 = core::vram_room(&q0);
+                        },
+                        [&] { q1 = core::gpu_mem_info(&free1, &tot1) == cudaSuccess; });
+        if (q0 && q1) {
+            const uint64_t base_own = rank_work_bytes(m_, rows_, need_xln, sp) + kMargin;
+            const uint64_t need0 = floor + base_own + 2 * (uint64_t) most0 * slot;
+            const uint64_t need1 = floor + base_own + 2 * (uint64_t) most1 * slot;
+            const uint64_t sp0 = room0 > need0 ? room0 - need0 : 0;
+            const uint64_t sp1 = free1 > need1 ? free1 - need1 : 0;
+            uint64_t spare = std::min(sp0, sp1);
+            const uint64_t io_bytes = (uint64_t) 2 * rows_ * 4;
+            for (int s = 1; s < kMaxPass && (int64_t) s * rows_ < rows; ++s) {
+                const int need_r = (int) std::min<int64_t>(rows_, rows - (int64_t) s * rows_);
+                const uint64_t b = st_rows(need_r) * rbytes + io_bytes;
+                if (b > spare) break;
+                extra_rows.push_back(need_r);
+                spare -= b;
+            }
         }
     }
 

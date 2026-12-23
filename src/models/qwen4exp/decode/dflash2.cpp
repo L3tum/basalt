@@ -3,9 +3,9 @@
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/diag.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -833,12 +833,18 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             batch_warmed_ = true;
         } else if (bg != nullptr && !bg->tried) {
             bg->tried = true;
-            size_t vfree = 0, vtot = 0;
+            // the room the engine may still take on this card: the budget's remaining when --vram-budget-mib is
+            // on, the card's free VRAM otherwise; an unreadable reading captures nothing, as at the serve's starts
+            bool known = false;
+            const uint64_t room = basalt::core::vram_room(&known);
             const int64_t min_mb = (int64_t) basalt::core::exp_flag("df_graph_min_mb", 450);
-            const bool vram_ok = basalt::core::gpu_mem_info(&vfree, &vtot) == cudaSuccess &&
-                                 (min_mb <= 0 || vfree >= (size_t) min_mb * 1048576ull);
+            const bool vram_ok = known && (min_mb <= 0 || room >= (uint64_t) min_mb * 1048576ull);
             if (!vram_ok) {
-                (void) cudaGetLastError();
+                // the skip is permanent for this row count (tried above), so the fault is worth a line: without it
+                // a support case sees only the eager fallback
+                basalt::log::info("basalt generate", "dflash2: the %d-row batch draft graph is not captured: %s", count,
+                                  known ? "under the df_graph_min_mb (--exp) minimum of room"
+                                  : basalt::core::vram_room_refusal("dflash2").c_str());
             } else if (!draft_ok(cudaStreamSynchronize(s), err)) {
                 return false;
             } else if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {

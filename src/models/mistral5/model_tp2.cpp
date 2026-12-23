@@ -791,7 +791,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         return {model::Status::Error,
                 core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need0 >> 20) +
                                       "/" + std::to_string(need1 >> 20) + " MiB on GPU " + std::to_string(device_) + "/" +
-                                      std::to_string(dev1_) + " (" + std::to_string(free0 >> 20) + "/" +
+                                      std::to_string(dev1_) + " (" + std::to_string(free0 >> 20) + " MiB room, " +
                                       std::to_string(free1 >> 20) + " MiB free)")};
     }
     ctx_ = want;

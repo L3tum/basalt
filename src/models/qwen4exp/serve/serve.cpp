@@ -111,21 +111,33 @@ void Engine::warm_pipe_graphs() {
     if (pipe_batch_on && pipe_ok && ver_b.max_t() >= 2) {
         // chain B: each row count captured on both cards
         const int dev1 = stages[0]->dev;
-        auto free_mib = [&](int dev) {
+        // every reading here is one scale - the room the engine may still take (the budget's remaining when
+        // budgeted, the card's free VRAM otherwise; the pipe's second card is not the one a budget covers, so it
+        // keeps host truth) - so the captured bytes' deltas hold in both modes; an unreadable reading (0) breaks
+        // the loop like the 256 MiB gate, the rest capturing on first use
+        bool room_known = true;   // the last reading's flag: an unreadable one is a fault, not a small card
+        auto room_mib = [&](int dev) {
             const basalt::core::OnDevice on(dev);
-            size_t f = 0, t = 0;
-            basalt::core::gpu_mem_info(&f, &t);
-            return (double) f / 1048576.0;
+            bool known = false;
+            const double mib = (double) basalt::core::vram_room(&known) / 1048576.0;
+            room_known = known;
+            return mib;
         };
         cudaDeviceSynchronize();
-        const double a0 = free_mib(0), b0 = free_mib(dev1);
+        const double a0 = room_mib(0), b0 = room_mib(dev1);
         const int top = std::min(a_zero ? ver.max_t() : S + 1, ver_b.max_t());
         int n = 0;
         std::string err_b;
         for (int R = 1; R <= top; ++R) {
             if (a_zero && R != basalt::core::Verifier::batch_graph_bucket(R, ver.max_t())) continue;
-            if (free_mib(0) < 256 || free_mib(dev1) < 256) {
-                basalt::log::warn("basalt serve", "pipe batch: stopped warming at %d rows, under 256 MiB free", R);
+            const double room0 = room_mib(0), room1 = room_mib(dev1);
+            if (!room_known) {
+                basalt::log::warn("basalt serve", "pipe batch: stopped warming at %d rows: %s", R,
+                                  basalt::core::vram_room_refusal("the pipe warm-up").c_str());
+                break;
+            }
+            if (room0 < 256 || room1 < 256) {
+                basalt::log::warn("basalt serve", "pipe batch: stopped warming at %d rows, under 256 MiB of room", R);
                 break;
             }
             bool ok = true;
@@ -148,7 +160,7 @@ void Engine::warm_pipe_graphs() {
             ++n;
         }
         cudaDeviceSynchronize();
-        const double a1 = free_mib(0), b1 = free_mib(dev1);
+        const double a1 = room_mib(0), b1 = room_mib(dev1);
         basalt::log::info("basalt serve", "pipe batch: chain B warmed %d row counts, %.0f MiB cuda0, %.0f MiB cuda1", n,
                           std::max(0.0, a0 - a1), std::max(0.0, b0 - b1));
         // the gate's own test (batch.cpp:158-166): the four verifiers hold every row count up to ver.max_t()
@@ -293,16 +305,22 @@ void Engine::init_repro_stage_budgets() {
         auto& st = *stages[k];
         if (!st.cache.segmented()) continue;
         const basalt::core::OnDevice on(st.dev);
-        size_t free_b = 0, total_b = 0;
-        if (const cudaError_t status = basalt::core::gpu_mem_info(&free_b, &total_b); status != cudaSuccess) {
-            (void) cudaGetLastError();
-            basalt::log::warn("basalt serve", "reproducible elastic KV: CUDA%d: startup free VRAM query failed (%s), using live room",
-                              st.dev, cudaGetErrorString(status));
+        // the snapshot freezes the plan the live clamp compares against: it must be seeded from the same figure the
+        // live room reads (vram_room: the budget's remaining on the budgeted card, the card's free VRAM otherwise).
+        // A host-truth seed beside a budget would sit a constant gap above the budget-aware live room: either the
+        // gap stays under the slack and the elastic KV grows past --vram-budget-mib, or it exceeds the slack and
+        // every grow rides the live room, so the snapshot stops being the plan. A stage card is a peer card, so
+        // this reads host truth there - the same figure as before.
+        bool room_known = false;
+        const uint64_t room_b = basalt::core::vram_room(&room_known);
+        if (!room_known) {
+            basalt::log::warn("basalt serve", "reproducible elastic KV: CUDA%d: %s, using live room", st.dev,
+                              basalt::core::vram_room_refusal("the startup VRAM reading").c_str());
             continue;
         }
         const int64_t tracked = tracked_kv_vram((int) k + 1);
-        stage_repro_kv_budget_[k] = basalt::program::kv_startup_budget((int64_t) free_b, tracked);
-        basalt::log::info("basalt serve", "reproducible elastic KV: CUDA%d: %lld MiB free in the startup budget", st.dev,
+        stage_repro_kv_budget_[k] = basalt::program::kv_startup_budget((int64_t) room_b, tracked);
+        basalt::log::info("basalt serve", "reproducible elastic KV: CUDA%d: %lld MiB of room in the startup budget", st.dev,
                           (long long) ((*stage_repro_kv_budget_[k] - tracked) >> 20));
     }
 }
@@ -311,16 +329,17 @@ void Engine::init_repro_kv_budget() {
     init_repro_stage_budgets();
     if (!o.reproducible || kv_floor <= 0 || !xcache.segmented()) return;
     const basalt::core::OnDevice on_main(0);
-    size_t free_b = 0, total_b = 0;
-    if (const cudaError_t status = basalt::core::gpu_mem_info(&free_b, &total_b); status != cudaSuccess) {
-        (void) cudaGetLastError();
-        basalt::log::warn("basalt serve", "reproducible elastic KV: startup free VRAM query failed (%s), using live room",
-                          cudaGetErrorString(status));
+    // the budgeted card seeds its snapshot from the budget's remaining (see init_repro_stage_budgets)
+    bool room_known = false;
+    const uint64_t room_b = basalt::core::vram_room(&room_known);
+    if (!room_known) {
+        basalt::log::warn("basalt serve", "reproducible elastic KV: %s, using live room",
+                          basalt::core::vram_room_refusal("the startup VRAM reading").c_str());
         return;
     }
     const int64_t tracked = tracked_kv_vram();
-    repro_kv_budget_ = basalt::program::kv_startup_budget((int64_t) free_b, tracked);
-    basalt::log::info("basalt serve", "reproducible elastic KV: %lld MiB free in the startup budget",
+    repro_kv_budget_ = basalt::program::kv_startup_budget((int64_t) room_b, tracked);
+    basalt::log::info("basalt serve", "reproducible elastic KV: %lld MiB of room in the startup budget",
                       (long long) ((*repro_kv_budget_ - tracked) >> 20));
 }
 
