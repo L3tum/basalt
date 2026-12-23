@@ -350,6 +350,39 @@ __device__ __forceinline__ void append_fp4_row(float x, int d, long long pos, in
     }
 }
 
+// kv_q4.cu's q4_group + q4_store for one row of one KV head (the Q4_0 V of the K8V4 cache): thread d holds value d,
+// one warp per 32-value block. The same arithmetic as that kernel: ties in |x| resolve to the larger value in EVERY
+// lane (so one block never gets two scales), the scale is the fp16 of mval / -8 and the code truncates x / d + 8.5;
+// this file runs with fast math, so both divisions keep the pinned .rn form and the multiply-add contracts as it does
+// in that file (fmad is on in both).
+__device__ __forceinline__ void append_q4_row(float x, int d, long long pos, int h, int n_kv_heads, int page_size,
+                                              const int32_t* table, uint8_t* pool) {
+    const int lane = d & 31, b = d >> 5;
+    float amax = fabsf(x), mval = x;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float a = __shfl_xor_sync(0xffffffffu, amax, o);
+        const float v = __shfl_xor_sync(0xffffffffu, mval, o);
+        if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
+    }
+    const float dd = div_ieee(mval, -8.0f);
+    const float id = dd != 0.0f ? div_ieee(1.0f, dd) : 0.0f;
+    const int q = __float2int_rz(x * id + 8.5f);
+    const uint8_t qc = (uint8_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
+    const uint8_t qhi = __shfl_down_sync(0xffffffffu, qc, 16);
+    const uint8_t byte = (uint8_t) (qc | (qhi << 4));
+    const uint16_t sbits = f16_from_f32(dd);
+    constexpr int blocks = HD / QK4_0;
+    constexpr int bytes = blocks * (int) sizeof(block_q4_0);
+    const long long page = (long long) table[pos / page_size];
+    if (page >= 0) {
+        const long long row = (page * n_kv_heads + h) * page_size + (pos % page_size);
+        block_q4_0* blk = reinterpret_cast<block_q4_0*>(pool + row * bytes) + b;
+        if (lane == 0) blk->d = sbits;
+        if (lane < 16) blk->qs[lane] = byte;
+    }
+}
+
 // One block per token and KV head, followed by a block for the indexer snapshot and appends.
 template <bool TAB, bool KV8>
 __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_kv, int page_size, const RopeArgs& ra,
@@ -392,6 +425,13 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
             kp[d] = kv[0];
             append_fp4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4);
             append_fp4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4);
+        } else if (a.kv_hybrid) {   // K8V4: the key stores unrotated (the per-token path's aliasing append wrote its one
+                                    // INT8 pool twice; the same codes once here), the value turns and packs to Q4_0
+            kp[d] = y;
+            append_q8_row(y, d, pos, h, n_kv, page_size, a.page_table, a.k_q, a.k_scale, nullptr, nullptr, 0, sums);
+            float vv[] = {v};
+            fwht_row(vv, row, d);
+            append_q4_row(vv[0], d, pos, h, n_kv, page_size, a.page_table, a.v_q4);
         } else if (KV8) {
             kp[d] = y;
             append_q8_row(y, d, pos, h, n_kv, page_size, a.page_table, a.k_q, a.k_scale, a.host.k_q,
@@ -554,10 +594,26 @@ void qsa_dec_kv_post(const QsaDecKvPost& a, int n, const QsaShapes& s, const Rop
     const unsigned kv_blocks = a.part == 2 ? 0u : (unsigned) (n * s.n_head_kv);
     const unsigned blocks = kv_blocks + (a.idx_raw != nullptr && a.part != 1 ? 1 : 0);
     if (blocks == 0) return;
-    if (ra.rt.cos != nullptr)
-        kv_post_kernel<true, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
-    else
-        kv_post_kernel<false, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+    if (kv_blocks > 0 && a.k_q == nullptr && a.k_q4 == nullptr && a.k_q80 == nullptr && a.k_pool == nullptr) {
+        basalt::log::error("basalt", "qsa_dec_kv_post: the window's rows have no K/V destination");
+        std::exit(1);
+    }
+    // The store the rows get: INT8 codes (and the packed NVFP4, whose branch precedes the KV8 one) ride the INT8
+    // instantiation, as they always did; k8v4's INT8 K and Q4_0 V ride it too (its branch likewise precedes KV8);
+    // the FP16 pools and k8v5's pack take the other. The rotated pools are picked
+    // by the body from the args before it reads KV8, so either instantiation runs them.
+    const bool int8 = a.k_q != nullptr || a.k_q4 != nullptr;
+    if (ra.rt.cos != nullptr) {
+        if (int8)
+            kv_post_kernel<true, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+        else
+            kv_post_kernel<true, false><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+    } else {
+        if (int8)
+            kv_post_kernel<false, true><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+        else
+            kv_post_kernel<false, false><<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+    }
     check("qsa_dec_kv_post");
 }
 

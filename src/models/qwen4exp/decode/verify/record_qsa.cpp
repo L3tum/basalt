@@ -48,11 +48,15 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // the per-token GEMVs / norms / RoPEs / copies of this layer as one launch over the window's rows each
     // - row-wise identical arithmetic
     const bool qb = n > 1 && !st.kv_q4;
-    // the K norm + RoPE, the INT8 (or a resident FP16 batch window's) appends, the tail snapshot and the
-    // indexer appends of the group's rows in one launch, the same bits
-    const bool fp16_batch = v_.batch_rec_ && !st.kv_int8 && !st.kv_k8v5 && st.kv_mode == 0;
-    const bool k8v5_batch = v_.batch_rec_ && st.kv_k8v5;
-    const bool fused_pre = (((st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_batch) &&
+    // the K norm + RoPE, the appends, the tail snapshot and the indexer appends of the group's rows in one launch,
+    // the same bits. The stores it writes: INT8 codes, a resident FP16 window's pools (solo or batch - a streamed or
+    // ringed FP16 cache keeps the per-token appends, which move whole blocks), k8v5's rotated Q8_0/Q5_1 pack, and
+    // k8v4's unrotated INT8 K with its rotated Q4_0 V (resident only, and its slots take turns: no segment kernels).
+    const bool fp16_res = !st.kv_int8 && !st.kv_k8v5 && st.kv_mode == 0;
+    const bool k8v5_pre = st.kv_k8v5;
+    const bool hybrid_pre = st.kv_hybrid && st.kv_mode == 0;   // the k8v4 cache is always resident (cli/options.cpp)
+    const bool fused_pre = (((st.kv_int8 || fp16_res) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_pre ||
+                            hybrid_pre) &&
                            qsa_dec_fused_supported(s);
     // NVFP4 in the same prelude: the rotation and pack live in that launch, so the layer stops paying
     // the per-token norm/rope, two FWHT launches, T appends and T indexer appends. The prelude's append writes the
@@ -65,6 +69,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         kp.k_q = st.k_q; kp.v_q = st.v_q; kp.k_scale = st.k_scale; kp.v_scale = st.v_scale;
         if (st.kv_q4) { kp.k_q4 = st.k_q4; kp.v_q4 = st.v_q4; kp.kv_fp4 = st.kv_fp4; }
         if (st.kv_k8v5) { kp.k_q80 = st.k_q80; kp.v_q51 = st.v_q51; }
+        if (st.kv_hybrid) { kp.v_q4 = st.v_q4; kp.kv_hybrid = true; }   // the V as Q4_0 blocks; the K rides k_q/k_scale
         kp.k_pool = st.k_pool; kp.v_pool = st.v_pool;
         kp.page_table = st.page_table; kp.host = st.host;
         kp.idx_raw = idx_raw; kp.idx_k_norm = (const float*) wikn->data;
@@ -84,7 +89,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         qp.q_full = v_.qfull_; qp.qcur = v_.qcur_; qp.pos_q = v_.pos_;
         qp.q_norm = (const float*) wqn->data; qp.q_idx = v_.qidx_; qp.pos_i = pos_i;
         qp.idx_q_norm = (const float*) wiqn->data; qp.eps = EPS;
-        qp.rot = fused_q4 || k8v5_batch;   // nvfp4 and k8v5 store rotated keys, so the query rotates with them
+        qp.rot = fused_q4 || k8v5_pre;   // nvfp4 and k8v5 store rotated keys, so the query rotates with them
         return qp;
     };
     // K, V and the selection each on a branch of their own, beside the query (one row: the multi-row GEMV is the
