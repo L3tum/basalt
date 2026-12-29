@@ -3,6 +3,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/log.hpp"
 #include "models/mistral5/decode_copies_state.hpp"
 
@@ -29,9 +30,10 @@ class DecodeCopies {
         uint64_t closed_wanted() const { return tier.closed_wanted(0); }
         uint64_t free_floor() const { return tier.free_floor(); }
         bool query_free_vram(uint64_t& free_out) const {
-            size_t free = 0, total = 0;
-            if (core::gpu_mem_info(&free, &total) != cudaSuccess) return false;
-            free_out = (uint64_t) free;
+            bool vram_known = false;
+            const uint64_t free = core::vram_room(&vram_known);   // the budget's remaining when budgeted, host-truth otherwise
+            if (!vram_known) return false;
+            free_out = free;
             return true;
         }
         DecodePlan::Source locate(int layer, int expert) const {

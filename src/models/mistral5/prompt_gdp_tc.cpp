@@ -1,5 +1,6 @@
 // src/models/mistral5/prompt_gdp_tc.cpp - strip scratch allocation for the chunk-16 tensor-core GDP prompt scan.
 #include "models/mistral5/prompt.hpp"
+#include "basalt/core/vram_budget.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/device_take.hpp"
@@ -28,18 +29,14 @@ bool PromptPath::alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t mar
     core::ExpertTier* tier = m_.tier();
     const uint64_t floor_m = (tier ? tier->free_floor() : 0) + margin;
     uint64_t spare = 0;
-    size_t free_now = 0, total_now = 0;
-    const cudaError_t me = core::gpu_mem_info(&free_now, &total_now);
-    if (me != cudaSuccess) {
-        if (me != cudaErrorMemoryAllocation) {
-            free_all();
-            err = std::string("cannot query free memory for gdp scan tc scratch: ") + cudaGetErrorString(me);
-            return false;
-        }
-        (void) cudaGetLastError();
-    } else {
-        spare = free_now > floor_m ? (uint64_t) free_now - floor_m : 0;
+    bool vram_known = false;
+    const uint64_t free_now = core::vram_room(&vram_known);
+    if (!vram_known) {
+        free_all();
+        err = core::vram_room_refusal("gdp scan tc scratch");
+        return false;
     }
+    spare = free_now > floor_m ? free_now - floor_m : 0;
     for (int attempt = 0; attempt < 2; ++attempt) {
         const GdpTcPlan tp = plan_gdp_tc(protect, b, own, loan_pool, spare);
         if (tp.mode == GdpTcMode::None) return true;

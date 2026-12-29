@@ -463,9 +463,9 @@ bool Session::open_prompt_path(int n_tokens) {
     if (short_prompt_) return false;
     // Leave room for the original chunk size and KV growth. A failed fit can still release the whole extension.
     if (!split_ && t->can_keep_for_prompt()) {
-        uint64_t free_b = 0, total = 0;
-        if (core::device_memory(m_.card_device(0), free_b, total, e) &&
-            t->keep_for_prompt(prefill_lend_bytes(n_tokens) + m_.context_bytes(), free_b)) return true;
+        bool vram_known = false;
+        const uint64_t free_b = core::vram_room(&vram_known);
+        if (vram_known && t->keep_for_prompt(prefill_lend_bytes(n_tokens) + m_.context_bytes(), free_b)) return true;
     }
     for (int c = 0; c < nc_; ++c) {
         core::OnDevice here(cs_[(size_t) c].dev);

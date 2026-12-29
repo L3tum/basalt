@@ -225,9 +225,10 @@ cudaError_t PromptPath::alloc_all() {
     const auto take_staging = [&] {
         if (!peer_direct) return (uint8_t*) bufs_.take(bytes, ok);
         if (!ok) return (uint8_t*) nullptr;
-        size_t free_b = 0, total_b = 0;
+        bool vram_known = false;
+        const uint64_t free_b = core::vram_room(&vram_known);
         const uint64_t floor_b = m_.tier() ? m_.tier()->free_floor() : 0;
-        if (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= floor_b && free_b - floor_b >= bytes) {
+        if (vram_known && free_b >= floor_b && free_b - floor_b >= bytes) {
             bool own_ok = true;
             void* p = core::device_take(bufs_.owned, bytes, own_ok);
             if (own_ok) return (uint8_t*) p;

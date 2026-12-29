@@ -349,10 +349,11 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     const uint64_t room = ImageEncoder::region_bytes(m_.geo(), pic.plan.cols, pic.plan.rows);
     if (m_.tp2()) {
         TpExpertStore* ex = m_.tp_experts();
-        size_t free_b = 0, total_b = 0;
+        bool vram_known = false;
+        const uint64_t free_b = core::vram_room(&vram_known);
         const uint64_t floor_b = ex->free_floor();
-        const auto st = core::gpu_mem_info(&free_b, &total_b);
-        if (st != cudaSuccess) (void) cudaGetLastError();
+        const auto st = vram_known ? cudaSuccess : cudaErrorUnknown;
+        if (!vram_known) (void) cudaGetLastError();
         grid = {};
         if (!tier_can_lend_for_prompt(ex->frozen())) {
             if (!enc.encode(pic, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err))
@@ -550,8 +551,9 @@ uint8_t* PromptPath::stage_kv_begin(int layer, const uint8_t* src, int64_t chunk
             kv_pass_layer_ = -1;
             kv_pass_staged_ = 0;
         }
-        size_t free_b = 0, total_b = 0;
-        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return nullptr;
+        bool vram_known = false;
+        const uint64_t free_b = core::vram_room(&vram_known);
+        if (!vram_known) return nullptr;
         const uint64_t keep = m_.tier()->free_floor() + kKvStageMargin;
         if (free_b <= keep || need_bytes > free_b - keep) return nullptr;
         if (cudaMalloc(&kv_stage_, need_bytes) != cudaSuccess) {

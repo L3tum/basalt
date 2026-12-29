@@ -27,8 +27,14 @@ void ExpertTier::tune_share(size_t card) {
     // Leave 32 MiB reduction headroom plus 48 MiB for lazy CUDA module and decode-graph allocations on the second card.
     const uint64_t acc_keep = (uint64_t) s_.share_max_tokens * (uint64_t) s_.n_embd * 4 + (80ull << 20);
     const uint64_t vram_budget = core::policy::peer_share_tune_budget(free_b, base_peer, peer_res, acc_keep, prefill_keep);
+    // the RAM the share's host buffers are sized within: the budget's remaining when budgeted (they are the engine's
+    // own RAM, and the reserve below is a margin inside the budget), the host's pinnable RAM otherwise
     platform::HostMemory hm;
-    const uint64_t host_avail = platform::host_available_memory(hm) ? hm.pinnable : 0;
+    bool ram_known = false;
+    const uint64_t budget_left = platform::ram_budget(&ram_known);
+    const uint64_t host_avail = platform::ram_budget_on()
+                                    ? (ram_known ? budget_left : 0)
+                                    : (platform::host_available_memory(hm) ? hm.pinnable : 0);
     const uint64_t host_reserve = platform::ram_reserve() + (1ull << 30);
 
     const int max_lexp = std::min(prefill::mmq::kGatherGroupMax, std::max(base_d.launch_experts, n_expert_));

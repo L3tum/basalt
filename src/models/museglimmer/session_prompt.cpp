@@ -191,7 +191,9 @@ model::Result Session::encode_large_image_pair(const std::vector<uint8_t>& first
     size_t first_free = 0, first_total = 0, second_free = 0, second_total = 0;
     {
         const core::OnDevice on(m_.device_of(0));
-        if (!on.ok() || core::gpu_mem_info(&first_free, &first_total) != cudaSuccess) {
+        bool known = false;
+        first_free = (size_t) core::vram_room(&known);
+        if (!on.ok() || !known) {
             (void) cudaGetLastError();
             return {model::Status::Error, "museglimmer: the first image encoder's room could not be measured"};
         }
@@ -300,7 +302,9 @@ model::Result Session::encode_large_image_pair(const std::vector<uint8_t>& first
         const uint64_t spare = room.first_spare;
         {
             const core::OnDevice on(m_.device_of(0));
-            if (!on.ok() || core::gpu_mem_info(&first_free, &first_total) != cudaSuccess) {
+            bool known = false;
+            first_free = (size_t) core::vram_room(&known);
+            if (!on.ok() || !known) {
                 (void) cudaGetLastError();
                 return {model::Status::Error, "museglimmer: the first image encoder's lent room could not be measured"};
             }
@@ -343,7 +347,10 @@ model::Result Session::encode_large_image_pair(const std::vector<uint8_t>& first
     const auto remaining = [&](int card, uint64_t spare) -> std::optional<model::Result> {
         size_t free_b = 0, total_b = 0;
         const core::OnDevice on(m_.device_of(card));
-        if (!on.ok() || core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        bool known = false;
+        if (card == 0) free_b = (size_t) core::vram_room(&known);
+        else if (on.ok() && core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) known = true;
+        if (!on.ok() || !known) {
             (void) cudaGetLastError();
             return model::Result{model::Status::Error, "museglimmer: the image encoder's remaining room could not be measured"};
         }

@@ -1,5 +1,6 @@
 // src/models/museglimmer/prompt.cpp - the prompt path of a Muse Glimmer session (prompt.hpp).
 #include "models/museglimmer/prompt.hpp"
+#include "basalt/core/vram_budget.hpp"
 
 #include "basalt/adapter/apply.hpp"
 #include "basalt/core/cuda_error.hpp"
@@ -490,9 +491,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             cudaStreamSynchronize(st);
             free_kv_prefetch();
         }
-        size_t free_b = 0, total_b = 0;
-        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess || free_b <= kv_keep ||
-            need_bytes * 2 > free_b - kv_keep)
+        bool vram_known = false;
+        const uint64_t free_b = core::vram_room(&vram_known);   // the budget's remaining when budgeted, host truth otherwise
+        if (!vram_known || free_b <= kv_keep || need_bytes * 2 > free_b - kv_keep)
             return false;
         if (!kv_copy_) {
             int lo = 0, hi = 0;

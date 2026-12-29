@@ -1,6 +1,7 @@
 // src/models/museglimmer/split_heads.cpp - at long context the card between its layer runs can take
 // one of a global layer's two attention groups. Only that head's history needs a second home.
 #include "models/museglimmer/session_internal.hpp"
+#include "basalt/core/vram_budget.hpp"
 
 #include "basalt/core/gpu_mem_info.hpp"
 
@@ -57,8 +58,12 @@ bool PeerHeads::init(const MuseGlimmerModel& m) {
         Side& dst = side[c];
         dst.device = m.device_of(c);
         const core::OnDevice on(dst.device);
+        // the main card's room is the budget's remaining when budgeted; the peer card keeps the host-truth reading
         size_t free = 0, total = 0;
-        core::gpu_mem_info(&free, &total);
+        bool main_known = false;
+        if (c == 0) free = (size_t) core::vram_room(&main_known);
+        else core::gpu_mem_info(&free, &total);
+        if (c == 0 && !main_known) free = 0;
         // Do not borrow the pool's unbacked cells, the model's reserve or room for the extra graphs.
         const uint64_t keep = m.pool_spare(c) + m.kv_pool(c).pool.free() + 2 * kSessionGraphs;
         while (groups[c] && free < keep + per * groups[c]) --groups[c];

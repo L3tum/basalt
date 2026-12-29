@@ -28,6 +28,14 @@ bool host_available_memory(HostMemory& h, const std::string&, const std::string&
 }
 uint64_t total_physical_memory() { return 64 * GiB; }
 uint64_t ram_reserve() { return 2 * GiB; }
+// the RAM budget is off in this test: its readings are the host's (the stubs above)
+uint64_t ram_budget_bytes() { return 0; }
+uint64_t ram_budget(bool* known, bool pinned) {
+    HostMemory h;
+    host_available_memory(h, {}, {}, {});
+    if (known) *known = true;
+    return ram_usable(h, ram_reserve(), pinned);
+}
 }  // namespace basalt::platform
 
 namespace basalt::core {

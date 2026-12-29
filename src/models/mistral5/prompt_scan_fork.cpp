@@ -1,5 +1,6 @@
 // src/models/mistral5/prompt_scan_fork.cpp - prompt scan-fork buffer allocation.
 #include "models/mistral5/prompt.hpp"
+#include "basalt/core/vram_budget.hpp"
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -21,18 +22,14 @@ bool PromptPath::alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t marg
     const uint64_t ex_b = (uint64_t) rows_ * g.n_used * g.n_latent * sizeof(float);
     const uint64_t floor_m = m_.tier()->free_floor() + margin;
     uint64_t spare = 0;
-    size_t free_now = 0, total_now = 0;
-    const cudaError_t mem_err = core::gpu_mem_info(&free_now, &total_now);
-    if (mem_err != cudaSuccess) {
-        if (mem_err != cudaErrorMemoryAllocation) {
-            free_all();
-            err = std::string("cannot query free memory for scan fork buffers: ") + cudaGetErrorString(mem_err);
-            return false;
-        }
-        (void) cudaGetLastError();
-    } else {
-        spare = free_now > floor_m ? (uint64_t) free_now - floor_m : 0;
+    bool vram_known = false;
+    const uint64_t free_now = core::vram_room(&vram_known);
+    if (!vram_known) {
+        free_all();
+        err = core::vram_room_refusal("scan fork buffers");
+        return false;
     }
+    spare = free_now > floor_m ? free_now - floor_m : 0;
     for (int attempt = 0; attempt < 2; ++attempt) {
         const ScanForkPlan fp = plan_scan_fork(inp_alias_, boundary_ >= 0, xq_b, ex_b, loan_pool, spare);
         if (fp.mode == ScanForkMode::None) return true;

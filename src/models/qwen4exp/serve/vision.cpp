@@ -10,6 +10,7 @@
 // pictures alone (their rows, their grids), which is what its running state names, so a conversation parked, restored
 // or continued finds its positions again.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
@@ -531,14 +532,13 @@ bool Engine::aux_vis_attach(int64_t tokens, std::string& e) {
         return false;
     }
     const size_t bytes = aux_vis_enc->arena_bytes((int) tokens);
-    size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
-        !pair_arena_fits(free_b, 0, bytes, kPairVisionSpare)) {
+    bool vram_known = false;
+    const uint64_t free_b = basalt::core::vram_room(&vram_known);
+    if (!vram_known || !pair_arena_fits(free_b, 0, bytes, kPairVisionSpare)) {
         (void) cudaGetLastError();
         e = "qwen4exp: insufficient CUDA0 room after paired image handle setup";
         return false;
     }
-    (void) total_b;
     void* buffer = nullptr;
     if (cudaMalloc(&buffer, bytes) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -646,15 +646,15 @@ Result Session::encode_image_pair(const uint8_t* first_data, size_t first_bytes,
             (void) cudaGetLastError();
             return {Status::NotImplemented, "qwen4exp: cannot select CUDA0 for paired image admission"};
         }
-        size_t free_b = 0, total_b = 0;
         const size_t minimum = e_.aux_vis_enc->arena_bytes(1);
-        if (e_.aux_vis_attached_tokens < 1 &&
-            (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
-             !pair_arena_fits(free_b, e_.aux_vis_bytes, minimum, kPairVisionSpare))) {
-            (void) cudaGetLastError();
-            return {Status::NotImplemented, "qwen4exp: insufficient CUDA0 room for the minimum paired image arena"};
+        if (e_.aux_vis_attached_tokens < 1) {
+            bool known = false;
+            const uint64_t free_b = basalt::core::vram_room(&known);
+            if (!known || !pair_arena_fits(free_b, e_.aux_vis_bytes, minimum, kPairVisionSpare)) {
+                (void) cudaGetLastError();
+                return {Status::NotImplemented, "qwen4exp: insufficient CUDA0 room for the minimum paired image arena"};
+            }
         }
-        (void) total_b;
     } catch (...) {
         return {Status::NotImplemented, "qwen4exp: independent image admission failed"};
     }
@@ -694,14 +694,14 @@ Result Session::encode_image_pair(const uint8_t* first_data, size_t first_bytes,
             (void) cudaGetLastError();
             return {Status::NotImplemented, "qwen4exp: cannot select CUDA0 for fitted pair admission"};
         }
-        size_t free_b = 0, total_b = 0;
-        if (e_.aux_vis_attached_tokens < aux_tokens &&
-            (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
-             !pair_arena_fits(free_b, e_.aux_vis_bytes, arena_bytes, kPairVisionSpare))) {
-            (void) cudaGetLastError();
-            return {Status::NotImplemented, "qwen4exp: insufficient CUDA0 room for the fitted paired image arena"};
+        if (e_.aux_vis_attached_tokens < aux_tokens) {
+            bool known = false;
+            const uint64_t free_b = basalt::core::vram_room(&known);
+            if (!known || !pair_arena_fits(free_b, e_.aux_vis_bytes, arena_bytes, kPairVisionSpare)) {
+                (void) cudaGetLastError();
+                return {Status::NotImplemented, "qwen4exp: insufficient CUDA0 room for the fitted paired image arena"};
+            }
         }
-        (void) total_b;
     } catch (...) {
         return {Status::NotImplemented, "qwen4exp: fitted paired image admission failed"};
     }

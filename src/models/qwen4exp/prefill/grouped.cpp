@@ -1,4 +1,5 @@
 #include "grouped_plan.hpp"
+#include "basalt/core/vram_budget.hpp"
 #include "run.hpp"
 #include "basalt/adapter/bank.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -109,8 +110,16 @@ struct TempStageSlab {
 
         reserve = std::max(reserve, size_t(1024) << 20);
         size_t avail_vram = 0, total_vram = 0;
-        const cudaError_t info = basalt::core::gpu_mem_info_after_reserve(reserve, &avail_vram, &total_vram);
-        if (info != cudaSuccess) {
+        if (basalt::core::vram_budget_on()) {
+            bool known = false;
+            const uint64_t room = basalt::core::vram_room(&known);
+            if (!known) {
+                err = basalt::core::vram_room_refusal("prefill");
+                return false;
+            }
+            avail_vram = room > reserve ? (size_t) (room - reserve) : 0;
+        } else if (const cudaError_t info = basalt::core::gpu_mem_info_after_reserve(reserve, &avail_vram, &total_vram);
+                   info != cudaSuccess) {
             err = std::string("prefill: querying disk stage memory: ") + cudaGetErrorString(info);
             return false;
         }

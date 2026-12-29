@@ -227,11 +227,9 @@ uint64_t Session::prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens
     core::ExpertTier* const t = m_.tier();
     if (!t) return 0;
     const core::OnDevice on(m_.device());
-    size_t free_b = 0, total_b = 0;
-    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-        cudaGetLastError();
-        return 0;
-    }
+    bool vram_known = false;
+    const uint64_t free_b = core::vram_room(&vram_known);
+    if (!vram_known) return 0;
     const uint64_t res_free = m_.kv_pool().reservoir.free_bytes();
     const uint64_t net_grow = grow > res_free ? grow - res_free : 0;
     const uint64_t avail = decode_copies_available_vram(free_b, m_.experts()->copy_bytes(), m_.idle_kept_bytes(this));

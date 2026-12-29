@@ -85,7 +85,12 @@ public:
         if (g.v_layers <= 2) return false;
         const uint64_t full = staged_bytes_full(g);
         constexpr uint64_t kPinHeadroom = 4ull << 30;
-        const uint64_t usable = platform::ram_usable(hm, ram_reserve, /*page_locked=*/true);
+        // the budget's remaining when budgeted (the pinned staging is the engine's own RAM), the host reading otherwise
+        bool known = false;
+        const uint64_t budget = platform::ram_budget(&known);
+        const uint64_t usable = platform::ram_budget_on()
+                                    ? (known ? budget : 0)
+                                    : platform::ram_usable(hm, ram_reserve, /*page_locked=*/true);
         return usable >= full + kPinHeadroom;
     }
     /// The page-locked bytes `stage` plans for this geometry and host memory state.

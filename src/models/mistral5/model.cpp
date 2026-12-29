@@ -879,12 +879,10 @@ bool Mistral5Model::reclaim_idle_kv(Session* except, uint64_t need_pool, uint64_
             if (kv_pool_[0].pool.free() < need_pool) return false;
         }
         if (need_vram > 0 || keep_free > 0) {
-            size_t free_b = 0, total_b = 0;
-            if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-                (void) cudaGetLastError();
-                return false;
-            }
-            if (!idle_kv_vram_satisfied(need_vram, keep_free, (uint64_t) free_b, kv_pool_[0].reservoir.free_bytes(),
+            bool vram_known = false;
+            const uint64_t free_b = core::vram_room(&vram_known);
+            if (!vram_known) return false;
+            if (!idle_kv_vram_satisfied(need_vram, keep_free, free_b, kv_pool_[0].reservoir.free_bytes(),
                                         count_reservoir))
                 return false;
         }
