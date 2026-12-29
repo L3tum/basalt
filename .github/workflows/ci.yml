@@ -1,19 +1,21 @@
 name: CI
 
-# One workflow, three jobs. publish builds Basalt's docker image through the shared reusable workflow
-# (l3tum/reusable-workflows/publish-forgejo) and pushes it to the internal registry everywhere except pull
-# requests; lint runs the fast checks on their own; test builds the engine on a Linux runner and runs the
-# cpu-labelled ctest tests and the server tests; gpu-test runs the gpu-labelled ctest tests on the self-hosted
-# GPU runner. The image is $INTERNAL_DOCKER_REGISTRY/l3tum/basalt tagged with the ref name; RELEASE_TAG stays at
-# its default because a tag push's ref_name is already the release tag, and SUBDIRECTORY/DOCKERFILE/IMAGE_NAME
-# stay at their defaults because the Dockerfile sits at the repo root.
+# One workflow, four jobs. publish builds Basalt's docker image through the shared reusable workflow
+# (l3tum/reusable-workflows/publish-forgejo) and pushes it to the internal registry only for a published release;
+# on branches, pull requests, schedules and manual runs it builds the image without pushing. lint runs the fast
+# checks on their own; test builds the engine on a Linux runner and runs the cpu-labelled ctest tests and the server
+# tests; gpu-test runs the gpu-labelled ctest tests on the self-hosted GPU runner. The image is
+# $INTERNAL_DOCKER_REGISTRY/l3tum/basalt tagged with the release tag on a release, or the ref name otherwise;
+# SUBDIRECTORY/DOCKERFILE/IMAGE_NAME stay at their defaults because the Dockerfile sits at the repo root.
 
 on:
-  # Unfiltered on purpose (maintainer decision): every branch and tag push builds and pushes its image, and a
-  # workflow_dispatch on a tag deliberately overwrites :latest.
+  # Every branch and tag push builds the image (without pushing it).
   push:
   # No paths filter: the Dockerfile copies the whole repo, so even a docs-only PR can change the image.
   pull_request:
+  # A published release tags and pushes the image (plus :latest).
+  release:
+    types: [published]
   workflow_dispatch:
   schedule:
     # Daily rebuild keeps the default-branch image current with the CUDA base image and the locked Python packages (uv.lock).
@@ -30,16 +32,17 @@ permissions:
 
 jobs:
   publish:
-    name: Build the docker image (push everywhere except PRs)
+    name: Build the docker image (push only on a release)
     # Forgejo-only guard: on a GitHub mirror of this repo the job skips instead of erroring on a registry that is not there.
     if: github.server_url != 'https://github.com'
     # Pinned to the commit on reusable-workflows' main that last changed publish-forgejo.yml; repoint when it moves.
     uses: l3tum/reusable-workflows/.github/workflows/publish-forgejo.yml@8b730606a67c0392e8952fa9122e82cc4f90c724
     with:
-      # PRs build only: PUSH=false makes the reusable workflow skip docker login and push, which is what fork PRs (no secrets) can run.
-      PUSH: ${{ github.event_name != 'pull_request' }}
-      # :latest follows release tags only; branch pushes and the daily schedule update their own tag only.
-      PUSH_LATEST: ${{ github.ref_type == 'tag' }}
+      # Build-only everywhere except a published release: PUSH=false skips docker login and push, so branches, PRs,
+      # schedules and manual runs all gate the image without needing registry credentials.
+      PUSH: ${{ github.event_name == 'release' && github.event.action == 'published' }}
+      # :latest follows a published release only; every other run tags/builds without pushing.
+      PUSH_LATEST: ${{ github.event_name == 'release' && github.event.action == 'published' }}
       # Object form (jq-validated by the reusable workflow, each entry becoming --build-arg); the Dockerfile's ARG
       # stays the local-build fallback. The value is a literal, not ${{ env.CUDA_TAG }}: the act-based runner does not
       # resolve the workflow-level env context in workflow_call inputs, and an empty --build-arg overrides the
