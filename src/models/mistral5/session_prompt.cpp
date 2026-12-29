@@ -376,7 +376,9 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     // During an external loan the reserved bytes may already be in use. Pay for the
     // encoder from the remaining copies and return only the segments it closed.
     const int64_t boundary = tier && m_.vram_loan() ? tier->mapped_base() : -1;
-    const uint64_t free_b = core::vram_room();   // the budget's remaining when budgeted, host-truth otherwise
+    bool vram_known = false;
+    size_t free_b = (size_t) core::vram_room(&vram_known);   // the budget's remaining when budgeted, host-truth otherwise
+    size_t total_b = 0;
     const uint64_t required = tier ? room + (boundary >= 0 ? 0 : tier->free_floor()) : 0;
     bool borrow = tier && tier_can_lend_for_prompt(tier->frozen()) && (boundary >= 0 || free_b < required);
     if (borrow) {

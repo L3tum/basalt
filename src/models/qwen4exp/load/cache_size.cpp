@@ -373,9 +373,14 @@ int cache_size(Context& context) {
             } else {
                 if (!context.prepare_dmtp(err)) return fatal_start_error(err);
                 context.prepare_dmtp = {};
-                if (basalt::core::gpu_mem_info_after_reserve((size_t) reserve_b, &avail_b, &total_b) != cudaSuccess)
-                    return fatal_start_error("cannot read free VRAM after loading DMTP");
-                free_b = avail_b + (size_t) reserve_b;
+                size_t avail_b = 0, total_b = 0;
+                if (basalt::core::vram_budget_on()) {
+                    free_b = basalt::core::vram_room();
+                } else {
+                    if (basalt::core::gpu_mem_info_after_reserve((size_t) reserve_b, &avail_b, &total_b) != cudaSuccess)
+                        return fatal_start_error("cannot read free VRAM after loading DMTP");
+                    free_b = avail_b + (size_t) reserve_b;
+                }
             }
         }
         int64_t slots = slots_within_budget(profile_blobs, (int64_t) free_b - reserve, cache_slot_bytes);
@@ -388,6 +393,7 @@ int cache_size(Context& context) {
             // primary card's re-read is the budget's remaining (the released reserve is a margin inside it); off it
             // is the card's free VRAM less the smaller reserve, as before.
             const size_t reduced = (size_t) o.vram_reserve_mib << 20;
+            size_t avail_b = 0, total_b = 0;
             if (basalt::core::vram_budget_on()) {
                 free_b = basalt::core::vram_room();
             } else {
@@ -516,7 +522,7 @@ int cache_size(Context& context) {
                                  "(%lld MiB), about %lld MiB more than this card has free. To make room: a smaller "
                                  "--max-context (the session, mostly its KV cache, takes %lld MiB at %lld tokens), "
                                  "--kv nvfp4, a smaller draft vocabulary (the draft head takes "
-                                 "%lld MiB now)%s, images on the CPU, or close other programs that use the GPU%s",
+                                 "%lld MiB now)%s, images on the CPU%s%s",
                          (long long) min_slots, (long long) (min_cache_bytes >> 20), (long long) short_mib,
                          (long long) session_mib, (long long) o.max_context, (long long) (draft_bind >> 20),
                          reserve_tip.c_str(), room_tip.c_str(),

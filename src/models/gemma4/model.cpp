@@ -677,7 +677,7 @@ bool Gemma4Model::lend_room(uint64_t bytes, std::string& err) {
         cudaDeviceSynchronize();
         tier_->settle();
         tier_->shrink();
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        free_b = basalt::core::vram_room();
         if (free_b >= bytes + card_spare_) {
             vis_lent_ = true;
             return true;
@@ -688,7 +688,7 @@ bool Gemma4Model::lend_room(uint64_t bytes, std::string& err) {
             tier_->lend_all();
             vis_lent_ = true;
         }
-        basalt::core::gpu_mem_info(&free_b, &total_b);
+        free_b = basalt::core::vram_room();
         if (free_b >= bytes + card_spare_) return true;
     }
     refill();

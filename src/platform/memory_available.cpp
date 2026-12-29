@@ -749,14 +749,16 @@ void start_ram_guard(uint64_t floor_bytes) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
             }
-                    have_hm = read_host_available_memory(hm, "", "", "", "");
-                    fallback_avail = have_hm ? 0 : os_available_memory();
-                    avail = guarded_ram_room();   // the budget's remaining when budgeted, host truth otherwise
-                    avail_after = avail;
+            HostMemory hm;
+            bool have_hm = read_host_available_memory(hm, "", "", "", "");
+            uint64_t fallback_avail = have_hm ? 0 : os_available_memory();
 #if defined(_WIN32)
             const uint64_t configured = g_guard_floor.load();
-            const RamGuardReading cur = have_hm ? ram_guard_reading(hm.physical(), configured)
-                                                : RamGuardReading{fallback_avail, configured};
+            // with a RAM budget the reclaim's reading is the budget's remaining: the machine's free RAM beside the
+            // budget is not the constraint the guard watches
+            const RamGuardReading cur = ram_budget_on() ? RamGuardReading{guarded_ram_room(), configured}
+                                                : (have_hm ? ram_guard_reading(hm.physical(), configured)
+                                                           : RamGuardReading{fallback_avail, configured});
             uint64_t avail = cur.available;
             const uint64_t floor = cur.floor;
             // A later give-back waits for the view to be read in again, so a long prompt read keeps it in check.
@@ -775,11 +777,10 @@ void start_ram_guard(uint64_t floor_bytes) {
                         logged_reclaim = true;
                     }
                     reclaim_view_now();
-        if (g_guard_on.load()) {
-            HostMemory hm;
-            const bool have_hm = read_host_available_memory(hm, "", "", "", "");
-            guard_judge(hm, have_hm, have_hm ? 0 : os_available_memory());
-        }
+                    have_hm = read_host_available_memory(hm, "", "", "", "");
+                    fallback_avail = have_hm ? 0 : os_available_memory();
+                    avail = guarded_ram_room();   // the budget's remaining when budgeted, host truth otherwise
+                    avail_after = avail;
                     last_reclaim = std::chrono::steady_clock::now();
                 }
             }

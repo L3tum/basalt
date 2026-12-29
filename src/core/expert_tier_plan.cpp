@@ -464,7 +464,7 @@ bool ExpertTier::resize_weighted_base(uint64_t& free_b, uint64_t room, std::stri
 
 bool ExpertTier::plan_ext(std::string& err) {
     bool vram_known = false;
-    const uint64_t free_b = core::vram_room(&vram_known);   // the budget's remaining when budgeted, host-truth otherwise
+    uint64_t free_b = core::vram_room(&vram_known);   // the budget's remaining when budgeted, host-truth otherwise
     if (!vram_known) {
         err = core::vram_room_refusal(s_.name);
         return false;

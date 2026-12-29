@@ -1,6 +1,7 @@
 // src/core/expert_tier_lend.cpp - what a prompt borrows from the VRAM expert tier and gives back:
 // keeping the hottest slots, lending the base or ext_ tail, and reclaiming.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/vram_budget.hpp"
 
 #include "basalt/core/deferred_restore.hpp"
 #include "basalt/core/device.hpp"

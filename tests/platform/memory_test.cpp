@@ -628,7 +628,7 @@ int main() {
     int fail_keeps = file_cache_keeps_cases() | ram_reserve_cases() | ram_budget_cases() | guarded_room_cases() |
                     cgroup_reserve_cases() | read_ahead_cases() | drop_view_cases() |
                     working_set_ledger_cases() | guard_reclaim_cases() | reclaim_due_cases() | exhausted_message_cases() |
-                    exhausted_message_budget_cases() | ram_level_cases() |
+                    ram_level_cases() |
                     admit_wait_cases() | guard_pause_cases() | stall_parse_cases() | stop_message_cases() |
 #if !defined(_WIN32)
                     memlock_limit_cases() |

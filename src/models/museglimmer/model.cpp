@@ -625,8 +625,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     }
     if (!place_layers(card_reads)) return fail(err);
     bool vram_known = false;
-    const uint64_t free_b = basalt::core::vram_room(&vram_known);
+    uint64_t free_b = basalt::core::vram_room(&vram_known);
     if (!vram_known) return fail(basalt::core::vram_room_refusal("museglimmer"));
+    const auto measure = [&]() -> model::Result {
+        vram_known = false;
+        free_b = basalt::core::vram_room(&vram_known);
+        if (!vram_known) return fail(basalt::core::vram_room_refusal("museglimmer"));
+        return {};
+    };
     program::log_vram_reserve("basalt museglimmer", reserve);
     const uint64_t spare = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
